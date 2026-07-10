@@ -186,6 +186,7 @@ T8 (pure parser) and the T9→T10 engine pair are independent and may be built i
 - **Not doing:** Scan wired in T13; Backfill disabled until T26; search/sort in T22.
 
 ### T8 — Config parser (pure)  *(chunk A5; parallelizable with T9/T10)*
+- **Status:** DONE
 - **Objective:** Pure functions turning channel text/base64 blobs into normalized `ParsedConfig`s
   with a dedup identity, across all four protocols.
 - **Inputs:** ARCH §2 (parser is leaf/pure), FR-8/9/10/11, ARCH §9 (raw_uri verbatim).
