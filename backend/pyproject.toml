@@ -7,10 +7,10 @@ dependencies = [
     "fastapi>=0.115",
     "uvicorn[standard]>=0.32",
     "pydantic>=2.9",
+    "telethon>=1.36",
 ]
-# NOTE: telethon / geoip2 are added when telegram/ and geo/ gain real logic
-# (later tasks) — not needed by the T0 scaffold and left out to keep this
-# chunk's install surface minimal.
+# NOTE: geoip2 is added when geo/ gains real logic (later task) — not
+# needed yet and left out to keep this chunk's install surface minimal.
 
 [project.optional-dependencies]
 dev = [
@@ -39,6 +39,12 @@ select = ["E", "F", "I", "UP", "B"]
 python_version = "3.12"
 strict = true
 files = ["app"]
+
+# telethon ships no py.typed marker / stubs (as of 1.44); only the seam
+# where we import it needs this relaxed, our own code stays strict.
+[[tool.mypy.overrides]]
+module = "telethon.*"
+ignore_missing_imports = true
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

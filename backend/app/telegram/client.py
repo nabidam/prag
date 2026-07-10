@@ -1,0 +1,264 @@
+"""Owns the single Telethon client (ARCHITECTURE.md §2 `telegram/client.py` row).
+
+This module is the only place in the backend that imports Telethon (ARCH §2
+boundary rule: `api/*` never imports Telethon or subprocess code — it calls
+this module's `TelegramService` instead, held on `app.state`).
+
+T3 scope: phone -> code -> optional 2FA password login, session persistence
+at `SESSION_PATH`, and auth status. `list_dialogs` (T6), live-forward /
+backfill (T17/T26), and `session_expired`/`flood_wait` WS events (T27) are
+later chunks — not built here.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import os
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Literal
+
+from telethon import TelegramClient
+from telethon.errors import (
+    AuthKeyError,
+    AuthKeyUnregisteredError,
+    FloodWaitError,
+    PasswordHashInvalidError,
+    PhoneCodeExpiredError,
+    PhoneCodeInvalidError,
+    PhoneNumberInvalidError,
+    RPCError,
+    SessionPasswordNeededError,
+)
+
+from app.config import Settings
+
+logger = logging.getLogger(__name__)
+
+# Telethon's `flood_sleep_threshold` (default 60s) silently `asyncio.sleep`s
+# through short FloodWaits inside the library call instead of raising. ARCH
+# §7 wants FloodWait to surface as a typed error every time (so callers can
+# publish the `flood_wait` event / return 429 rather than the event loop
+# quietly blocking for up to a minute inside a single await) — set it to 0
+# so every FloodWaitError is always raised to us.
+_FLOOD_SLEEP_THRESHOLD = 0
+
+LoginStep = Literal["code", "password", "done"]
+
+
+@dataclass(frozen=True)
+class FloodWait(Exception):
+    """Telegram rate-limited us; caller should surface `retry_after` (ARCH §7)."""
+
+    retry_after: int
+
+    def __str__(self) -> str:
+        return f"flood wait: retry after {self.retry_after}s"
+
+
+@dataclass(frozen=True)
+class SessionExpired(Exception):
+    """The persisted session is no longer valid (ARCH §7, used from T27)."""
+
+    def __str__(self) -> str:
+        return "telegram session expired"
+
+
+@dataclass(frozen=True)
+class InvalidPhone(Exception):
+    """`send_code` was called with a phone number Telegram rejects (EC-1)."""
+
+    def __str__(self) -> str:
+        return "invalid phone number"
+
+
+@dataclass(frozen=True)
+class InvalidCode(Exception):
+    """`verify_code` was called with a wrong code (EC-2)."""
+
+    def __str__(self) -> str:
+        return "invalid code"
+
+
+@dataclass(frozen=True)
+class CodeExpired(Exception):
+    """The login code expired before `verify_code` was called."""
+
+    def __str__(self) -> str:
+        return "code expired"
+
+
+@dataclass(frozen=True)
+class WrongPassword(Exception):
+    """`verify_password` was called with the wrong 2FA password (EC-3)."""
+
+    def __str__(self) -> str:
+        return "wrong password"
+
+
+@dataclass(frozen=True)
+class AuthStatus:
+    """Domain shape behind `GET /api/auth/status` (ARCH §4) — no PII beyond phone."""
+
+    authenticated: bool
+    phone: str | None = None
+
+
+class TelegramService:
+    """The single owned Telethon client: login flow + auth status + logout.
+
+    One client instance, one `asyncio.Lock` serializing every Telethon call
+    (ARCH §1 concurrency model: "Telegram serial (one Telethon client, one
+    lock)"). The client is constructed lazily on first use — building this
+    service in `main.py`'s lifespan never touches the network or blocks
+    startup on auth.
+    """
+
+    def __init__(self, settings: Settings) -> None:
+        self._settings = settings
+        self._session_path: Path = settings.session_path
+        self._client: TelegramClient | None = None
+        self._lock = asyncio.Lock()
+        # In-memory only: the phone mid-login, and the phone of the account
+        # that completed login this process lifetime. Phone-prefill on a
+        # relogin *after a restart* (when this is None again) is T27 scope.
+        self._phone: str | None = None
+
+    async def send_code(self, phone: str) -> LoginStep:
+        """Trigger a real Telegram code send. Always the first login step.
+
+        Telethon only learns whether 2FA is needed once a code is verified
+        (`SessionPasswordNeededError` from `sign_in`), so this always
+        resolves to `"code"` — kept as a `LoginStep` return (rather than a
+        bare `Literal["code"]`) so its shape matches `verify_code`'s for T4.
+        """
+        async with self._lock:
+            client = await self._get_client()
+            try:
+                await client.send_code_request(phone)
+            except FloodWaitError as exc:
+                raise FloodWait(retry_after=exc.seconds) from exc
+            except PhoneNumberInvalidError as exc:
+                logger.warning("telegram.send_code invalid_phone")
+                raise InvalidPhone() from exc
+            self._phone = phone
+            return "code"
+
+    async def verify_code(self, code: str) -> LoginStep:
+        """Complete sign-in with the code, or report a 2FA password is needed."""
+        async with self._lock:
+            if self._phone is None:
+                raise RuntimeError("verify_code called before a successful send_code")
+            client = await self._get_client()
+            try:
+                await client.sign_in(phone=self._phone, code=code)
+            except SessionPasswordNeededError:
+                return "password"
+            except FloodWaitError as exc:
+                raise FloodWait(retry_after=exc.seconds) from exc
+            except PhoneCodeExpiredError as exc:
+                logger.warning("telegram.verify_code code_expired")
+                raise CodeExpired() from exc
+            except PhoneCodeInvalidError as exc:
+                logger.warning("telegram.verify_code invalid_code")
+                raise InvalidCode() from exc
+            self._secure_session_file()
+            return "done"
+
+    async def verify_password(self, password: str) -> LoginStep:
+        """Complete 2FA sign-in. Never logs the password itself (NFR-2)."""
+        async with self._lock:
+            client = await self._get_client()
+            try:
+                await client.sign_in(password=password)
+            except FloodWaitError as exc:
+                raise FloodWait(retry_after=exc.seconds) from exc
+            except PasswordHashInvalidError as exc:
+                logger.warning("telegram.verify_password wrong_password")
+                raise WrongPassword() from exc
+            self._secure_session_file()
+            return "done"
+
+    async def is_authenticated(self) -> bool:
+        """True iff a usable session is on disk and Telegram still honors it.
+
+        No session file at all is answered from the filesystem alone — no
+        client is constructed and no network call is made, so this is safe
+        to call at any time (including headless, with no Telegram
+        credentials configured).
+        """
+        if not self._session_path.exists():
+            return False
+        client = await self._get_client()
+        try:
+            return bool(await client.is_user_authorized())
+        except (AuthKeyError, AuthKeyUnregisteredError):
+            # GET /api/auth/status (ARCH §4) has no error case — an invalid
+            # session reads as "not authenticated", not a thrown error.
+            logger.warning("telegram.session_invalid")
+            return False
+
+    async def status(self) -> AuthStatus:
+        """Backs `GET /api/auth/status` (ARCH §4)."""
+        authenticated = await self.is_authenticated()
+        if not authenticated:
+            return AuthStatus(authenticated=False)
+        return AuthStatus(authenticated=True, phone=self._phone)
+
+    async def logout(self) -> None:
+        """Log out server-side, drop the local client, delete the session.
+
+        Telethon's `log_out()` deletes the on-disk session itself on
+        success; we still drop our client handle so the next call rebuilds
+        a fresh, unauthenticated one against whatever session file remains.
+        """
+        async with self._lock:
+            if self._client is not None:
+                try:
+                    await self._client.log_out()
+                except RPCError as exc:
+                    logger.warning("telegram.logout_failed error=%s", type(exc).__name__)
+                finally:
+                    await self._client.disconnect()
+                    self._client = None
+            self._phone = None
+
+    async def close(self) -> None:
+        """Disconnect cleanly on process shutdown (called from lifespan)."""
+        if self._client is not None and self._client.is_connected():
+            await self._client.disconnect()
+
+    async def _get_client(self) -> TelegramClient:
+        """Lazily construct + connect the one owned client."""
+        if self._client is None:
+            api_id, api_hash = self._require_credentials()
+            self._session_path.parent.mkdir(parents=True, exist_ok=True)
+            self._client = TelegramClient(
+                str(self._session_path),
+                api_id,
+                api_hash,
+                flood_sleep_threshold=_FLOOD_SLEEP_THRESHOLD,
+            )
+        if not self._client.is_connected():
+            await self._client.connect()
+            self._secure_session_file()
+        return self._client
+
+    def _require_credentials(self) -> tuple[int, str]:
+        api_id = self._settings.telegram_api_id
+        api_hash = self._settings.telegram_api_hash
+        if not api_id or not api_hash:
+            raise RuntimeError(
+                "TELEGRAM_API_ID and TELEGRAM_API_HASH must be set (ARCH §8) "
+                "before the Telegram client can connect"
+            )
+        return int(api_id), api_hash
+
+    def _secure_session_file(self) -> None:
+        """Best-effort chmod 600 on the session file (NFR-2). Never crashes."""
+        try:
+            if self._session_path.exists():
+                os.chmod(self._session_path, 0o600)
+        except OSError:
+            logger.warning("telegram.session_chmod_failed path=%s", self._session_path)

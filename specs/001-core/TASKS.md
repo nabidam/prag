@@ -88,6 +88,7 @@ T8 (pure parser) and the T9→T10 engine pair are independent and may be built i
 - **Not doing:** no auth guard (stub: always show shell), no page content, no WS.
 
 ### T3 — Telegram client: real Telethon login flow  *(chunk A3, part 1)*
+- **Status:** DONE (real-login ACs deferred to DEMO GATE 1)
 - **Objective:** A single owned Telethon client that performs phone→code→2FA login, persists the
   session, and reports auth status; FloodWait mapped to a typed error.
 - **Inputs:** ARCH §2 (telegram boundary), §7 (error mapping), §8 (`SESSION_PATH`), FR-1/6, NFR-2.

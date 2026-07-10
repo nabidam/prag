@@ -3,7 +3,9 @@
 T0 scope: lifespan-managed idempotent DB init (schema + seed) and a health
 check. T1 adds serving the built frontend (ARCHITECTURE.md §9 — one backend
 service serves API + static assets, no nginx) with an SPA fallback so
-client-side routes (e.g. /channels) resolve on a hard reload.
+client-side routes (e.g. /channels) resolve on a hard reload. T3 adds the
+owned Telegram service, constructed here and held on `app.state` per the
+ARCH §2 boundary rule (`api/*` calls it; it never imports Telethon itself).
 """
 
 from __future__ import annotations
@@ -20,6 +22,7 @@ from fastapi.staticfiles import StaticFiles
 
 from app import db
 from app.config import get_settings
+from app.telegram.client import TelegramService
 
 logger = logging.getLogger(__name__)
 
@@ -29,14 +32,22 @@ FRONTEND_DIST = Path(__file__).resolve().parent.parent.parent / "frontend" / "di
 
 @asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncIterator[None]:
-    """Open the DB and run idempotent schema/seed init before serving."""
+    """Open the DB, construct the Telegram service, and hold both on state.
+
+    Constructing `TelegramService` never touches the network — the Telethon
+    client is built and connected lazily on first use (T3), so a missing
+    session file or missing TELEGRAM_API_ID/HASH never blocks startup.
+    """
     settings = get_settings()
     conn = await asyncio.to_thread(db.open_db, settings.db_path)
     app.state.db = conn
     logger.info("database ready at %s", settings.db_path)
+    telegram_service = TelegramService(settings)
+    app.state.telegram = telegram_service
     try:
         yield
     finally:
+        await telegram_service.close()
         await asyncio.to_thread(conn.close)
 
 

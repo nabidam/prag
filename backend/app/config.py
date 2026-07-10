@@ -30,9 +30,11 @@ class Settings:
 def get_settings() -> Settings:
     """Read env-tier configuration with ARCH §8 defaults.
 
-    `telegram_api_id`/`telegram_api_hash` are read but not required here:
-    they become mandatory once `telegram/client.py` actually opens a
-    session (a later chunk) — this scaffold never touches Telegram.
+    `telegram_api_id`/`telegram_api_hash` are read but not validated here —
+    they stay optional at this layer so the app still boots (health check,
+    tests) without Telegram credentials configured. `telegram/client.py`
+    (T3) is the only module that requires them, and only once a login call
+    actually needs a connected client (never at construction/startup).
     """
     return Settings(
         bind_host=os.environ.get("BIND_HOST", "127.0.0.1"),
