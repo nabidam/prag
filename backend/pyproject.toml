@@ -8,6 +8,7 @@ dependencies = [
     "uvicorn[standard]>=0.32",
     "pydantic>=2.9",
     "telethon>=1.36",
+    "python-dotenv>=1.0",
 ]
 # NOTE: geoip2 is added when geo/ gains real logic (later task) — not
 # needed yet and left out to keep this chunk's install surface minimal.

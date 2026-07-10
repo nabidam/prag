@@ -281,6 +281,8 @@ Two tiers:
 1. **Environment / deploy-time** (`config.py`, from env, set in `docker-compose.yml`): `TELEGRAM_API_ID`, `TELEGRAM_API_HASH` (required, from my.telegram.org), `SESSION_PATH` (default `/secrets/session.session`), `DB_PATH` (default `/data/app.db`), `XRAY_BIN` (default bundled path), `GEOLITE_DB` (default bundled path), `BIND_HOST` (default `127.0.0.1`; set a LAN IP/`0.0.0.0` on a trusted network so phone clients can reach `/sub` — NFR-3), `PORT` (default 8000). Secrets (`API_HASH`, session) never logged, never returned by any endpoint (NFR-2).
 2. **Runtime / user-tunable** (`settings` table, S3, FR-31): scan_interval_min, test_workers, connect_timeout_s, probe_timeout_s, probe_url, speedtest_top_n. Read fresh at the start of each scheduler cycle so a saved change applies next cycle (AC-V6). Defaults seeded on first startup (§3).
 
+**Local dev:** copy `.env.example` → `.env` (repo root, git-ignored) and fill in `TELEGRAM_API_ID`/`TELEGRAM_API_HASH` from my.telegram.org. `config.py` autoloads the repo-root `.env` at import time (anchored to the file path, cwd-independent; a real exported env var overrides the file). In Docker the same keys are injected by compose and no `.env` exists in the image.
+
 Docker Compose bundles: backend image (Python + xray-core binary + GeoLite2-Country.mmdb baked in), built frontend static assets served by the backend. Volumes: `./data` (SQLite), `./secrets` (session file, host-side chmod 600). Ports published to `BIND_HOST` (default `127.0.0.1`; LAN opt-in for phone access to `/sub`).
 
 ---

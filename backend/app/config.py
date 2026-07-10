@@ -11,6 +11,19 @@ from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
 
+from dotenv import load_dotenv
+
+# Local-dev convenience: load the repo-root `.env` into the process env if
+# present, so `uvicorn` run directly (from any cwd) picks up
+# TELEGRAM_API_ID/HASH etc. without exporting them by hand. Path is anchored
+# to this file (backend/app/config.py → repo root is parents[2]), not cwd, so
+# it works whether you launch from the repo root or from backend/. In Docker
+# (ARCH §8) the env is injected by compose and no `.env` file exists in the
+# image, so this is a harmless no-op. `override=False`: a real exported env
+# var always wins over the file.
+_REPO_ROOT = Path(__file__).resolve().parents[2]
+load_dotenv(_REPO_ROOT / ".env", override=False)
+
 
 @dataclass(frozen=True)
 class Settings:
