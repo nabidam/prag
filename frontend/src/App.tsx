@@ -1,25 +1,42 @@
-// T2 scope: client-side route table (ARCH §5). Login (S4) is a standalone
-// route outside AppShell; Proxies/Channels/Settings (S1-S3) are children of
-// the AppShell layout route, so they render inside the shell (sidebar +
-// status-strip slot + outlet).
-//
-// No auth guard yet (task stub, per T2's "Not doing") — ARCH §5's
-// `if !authenticated -> Login` redirect lands with the real
-// `GET /api/auth/status` check in a later task; for now the shell always
-// renders and /login is reachable directly.
-import { Route, Routes } from "react-router-dom";
+// App-level route table + auth guard (ARCH §5: "App (router; guards on
+// /api/auth/status)"). Replaces the T2 "always show shell" stub: the shell
+// routes (/, /channels, /settings) are now gated on GET /api/auth/status —
+// authenticated:false redirects to /login, authenticated:true redirects an
+// authenticated user away from /login back to /. AC-K1.
+import { Navigate, Route, Routes } from "react-router-dom";
 
 import AppShell from "./components/AppShell";
+import { useAuthStatus } from "./lib/api";
 import Channels from "./pages/Channels";
 import Login from "./pages/Login";
 import Proxies from "./pages/Proxies";
 import Settings from "./pages/Settings";
 
 export default function App() {
+  const { data, isPending } = useAuthStatus();
+
+  // While the very first status fetch is in flight, render a neutral
+  // loading state — never flash S4 (or the shell) before we actually know
+  // which one is correct (T5 AC: "not a flash of login").
+  if (isPending) {
+    return (
+      <div className="flex min-h-screen items-center justify-center bg-background">
+        <p className="text-label text-muted-foreground" role="status">
+          Loading…
+        </p>
+      </div>
+    );
+  }
+
+  // A failed status check (backend unreachable, etc.) has no `data` — fail
+  // safe to the login screen rather than the shell; the status query keeps
+  // retrying underneath and the guard re-evaluates once it resolves.
+  const authenticated = data?.authenticated ?? false;
+
   return (
     <Routes>
-      <Route path="/login" element={<Login />} />
-      <Route element={<AppShell />}>
+      <Route path="/login" element={authenticated ? <Navigate to="/" replace /> : <Login />} />
+      <Route element={authenticated ? <AppShell /> : <Navigate to="/login" replace />}>
         <Route path="/" element={<Proxies />} />
         <Route path="/channels" element={<Channels />} />
         <Route path="/settings" element={<Settings />} />

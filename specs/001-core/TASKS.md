@@ -129,6 +129,7 @@ T8 (pure parser) and the T9→T10 engine pair are independent and may be built i
 - **Not doing:** no channel seeding; no frontend.
 
 ### T5 — Login wizard S4 + auth guard  *(chunk A3, part 3)*
+- **Status:** DONE (real login+session-reuse verified at GATE 1; guard+error-states headless-verified)
 - **Objective:** The 3-step login wizard and the app-level guard that routes unauthenticated users
   to S4 and authenticated users to the shell.
 - **Inputs:** UX S4 + F1 steps 1–3, ARCH §5 guard, EC-1/2/3.
