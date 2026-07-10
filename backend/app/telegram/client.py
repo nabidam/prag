@@ -6,8 +6,12 @@ this module's `TelegramService` instead, held on `app.state`).
 
 T3 scope: phone -> code -> optional 2FA password login, session persistence
 at `SESSION_PATH`, and auth status. T6 adds `list_dialogs` (channel/group
-seeding). Live-forward / backfill (T17/T26) and `session_expired`/
-`flood_wait` WS events (T27) are later chunks — not built here.
+seeding). T11 adds `iter_history` — the manual-scan catch-up read
+(`scheduler/loop.py` needs a "read a channel's history since a timestamp"
+capability and ARCH §2 puts all Telethon behind this service, so it lands
+here rather than in the scheduler). Live-forward (T17/T26) and
+`session_expired`/`flood_wait` WS events (T27) are later chunks — not
+built here.
 """
 
 from __future__ import annotations
@@ -16,6 +20,7 @@ import asyncio
 import logging
 import os
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Literal
 
@@ -43,6 +48,12 @@ logger = logging.getLogger(__name__)
 # quietly blocking for up to a minute inside a single await) — set it to 0
 # so every FloodWaitError is always raised to us.
 _FLOOD_SLEEP_THRESHOLD = 0
+
+# Safety valve on the manual-scan catch-up read (T11): a full user-chosen
+# backfill window is T26 scope, not this — this cap just keeps a
+# pathologically chatty/never-scanned channel from reading unbounded
+# history into memory in one `run_scan()` call.
+_HISTORY_LIMIT = 500
 
 LoginStep = Literal["code", "password", "done"]
 
@@ -258,6 +269,33 @@ class TelegramService:
                     )
                 )
             return result
+
+    async def iter_history(self, channel_id: int, since: int | None) -> list[str]:
+        """Read text messages posted in `channel_id` after `since` (unix
+        seconds, exclusive; `None` reads from the beginning of the channel's
+        history) — the manual-scan catch-up read (T11 `scheduler/loop.py`,
+        ARCH §2 "read history since `channels.last_scanned`"). Non-text
+        messages (media-only, service messages) are skipped: only
+        `Message.message` is returned, so the parser (a pure function over
+        text) never has to know about Telethon message types.
+
+        Serialized under the same lock as every other Telethon call (ARCH
+        §1/§2 "Telegram serial"). Bounded by `_HISTORY_LIMIT` per call as a
+        safety valve — see its docstring.
+        """
+        async with self._lock:
+            client = await self._get_client()
+            offset_date = datetime.fromtimestamp(since, tz=UTC) if since is not None else None
+            texts: list[str] = []
+            try:
+                async for message in client.iter_messages(
+                    channel_id, offset_date=offset_date, reverse=True, limit=_HISTORY_LIMIT
+                ):
+                    if message.message:
+                        texts.append(message.message)
+            except FloodWaitError as exc:
+                raise FloodWait(retry_after=exc.seconds) from exc
+            return texts
 
     async def logout(self) -> None:
         """Log out server-side, drop the local client, delete the session.

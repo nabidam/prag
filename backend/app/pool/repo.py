@@ -1,9 +1,8 @@
 """The DB access layer (ARCHITECTURE.md §2). All SQL lives in this module.
 
 T0 scope: the settings table (seed/get). T6 adds `channels` seed/list/patch.
-Proxies CRUD, dedup upsert and working-set queries land in later chunks
-alongside the code that needs them (parser/testing/scheduler), per
-CONVENTIONS "no future-task logic".
+T11 adds `proxies` dedup-upsert + a minimal working-set list, plus the
+channel scan-bookkeeping update the scheduler calls after each scan.
 """
 
 from __future__ import annotations
@@ -146,3 +145,171 @@ def set_channel_enabled(conn: sqlite3.Connection, channel_id: int, enabled: bool
     )
     conn.commit()
     return cur.rowcount > 0
+
+
+def bump_channel_scan_stats(
+    conn: sqlite3.Connection, channel_id: int, *, scanned_at: int, configs_found_delta: int
+) -> None:
+    """Update one channel's scan bookkeeping after the scheduler (T11) reads
+    its history: `last_scanned` is set to `scanned_at`, `configs_found` is
+    incremented (not overwritten) by `configs_found_delta`.
+
+    Additive rather than overwriting: each scan only reads *new* history
+    since the previous `last_scanned` (catch-up, ARCH §2/FR-19), so
+    `configs_found` is a running "total configs ever found in this channel"
+    counter (the S2 column) — overwriting it on every scan would silently
+    lose the count from earlier scans. This is also why the SAME config
+    identity seen in two enabled channels in one scan still bumps BOTH
+    channels' `configs_found` by their own sighting count: this counter is
+    per-channel provenance, independent of the cross-channel dedup that
+    `upsert_working_proxies` applies to the `proxies` table itself.
+    """
+    conn.execute(
+        "UPDATE channels SET last_scanned = ?, configs_found = configs_found + ? WHERE id = ?",
+        (scanned_at, configs_found_delta, channel_id),
+    )
+    conn.commit()
+
+
+@dataclass(frozen=True)
+class ProxyUpsert:
+    """One working proxy to persist (T11 scheduler dedup-upsert input).
+
+    Built by the scheduler from a `ParsedConfig` + the `TestResult` the
+    engine returned for it. Only `status == "working"` results are ever
+    turned into one of these — the scheduler does not ask this module to
+    persist `dead` results (T11 "no revalidation", `proxies.status` for
+    untested/dead/blacklisted is out of scope here).
+    """
+
+    identity: str
+    raw_uri: str
+    protocol: Literal["vmess", "vless", "trojan", "ss"]
+    address: str
+    port: int
+    remark: str | None
+    transport: str
+    security: str
+    latency_ms: int | None
+    first_channel: int | None
+    first_seen: int
+    last_tested: int
+
+
+def upsert_working_proxies(conn: sqlite3.Connection, proxies: Sequence[ProxyUpsert]) -> int:
+    """Idempotent dedup-upsert into `proxies` on `UNIQUE(identity)` (ARCH §3).
+
+    First sighting of an identity inserts the full row (`status='working'`,
+    `first_channel` = the channel that discovered it, ARCH §3 ECg-1). A
+    repeat identity — already present from an earlier scan, or seen again
+    in the SAME scan via a second channel — does NOT duplicate the row and
+    does NOT touch `raw_uri`/`first_channel`/`first_seen`/`pinned`/`status`
+    (source + pin/blacklist state stay put); only `latency_ms`/`last_tested`
+    are refreshed as lightweight freshness bookkeeping. Callers are
+    responsible for passing at most one `ProxyUpsert` per identity per call
+    (the scheduler dedups its batch before calling this) — this function
+    itself only guards against conflicts with rows already in the table.
+
+    Returns the number of genuinely new rows inserted.
+    """
+    if not proxies:
+        return 0
+    existing = {row["identity"] for row in conn.execute("SELECT identity FROM proxies").fetchall()}
+    conn.executemany(
+        """
+        INSERT INTO proxies (
+            identity, raw_uri, protocol, address, port, remark, transport,
+            security, status, latency_ms, first_channel, first_seen, last_tested
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'working', ?, ?, ?, ?)
+        ON CONFLICT(identity) DO UPDATE SET
+            latency_ms = excluded.latency_ms,
+            last_tested = excluded.last_tested
+        """,
+        [
+            (
+                p.identity,
+                p.raw_uri,
+                p.protocol,
+                p.address,
+                p.port,
+                p.remark,
+                p.transport,
+                p.security,
+                p.latency_ms,
+                p.first_channel,
+                p.first_seen,
+                p.last_tested,
+            )
+            for p in proxies
+        ],
+    )
+    conn.commit()
+    return sum(1 for p in proxies if p.identity not in existing)
+
+
+@dataclass(frozen=True)
+class ProxyRow:
+    """One `proxies` row (ARCH §3 columns) — backs `GET /api/proxies` (T12)."""
+
+    id: int
+    identity: str
+    raw_uri: str
+    protocol: Literal["vmess", "vless", "trojan", "ss"]
+    address: str
+    port: int
+    remark: str | None
+    transport: str | None
+    security: str | None
+    status: Literal["untested", "working", "dead", "blacklisted"]
+    latency_ms: int | None
+    speed_kbps: int | None
+    country_code: str | None
+    pinned: bool
+    first_channel: int | None
+    first_seen: int
+    last_tested: int | None
+    fail_count: int
+
+
+ProxyStatus = Literal["untested", "working", "dead", "blacklisted"]
+
+
+def list_proxies(conn: sqlite3.Connection, *, status: ProxyStatus = "working") -> list[ProxyRow]:
+    """Minimal proxy list, filtered by `status` (default `working`, matching
+    `GET /api/proxies`'s default — ARCH §4). Ordered the same way as
+    `idx_proxies_working` (pinned desc, latency asc) so the default working
+    view is already sorted usefully. Full search/sort/protocol/country
+    filters are T20 scope — kept minimal here for T12/T13 to build on.
+    """
+    rows = conn.execute(
+        """
+        SELECT id, identity, raw_uri, protocol, address, port, remark, transport,
+               security, status, latency_ms, speed_kbps, country_code, pinned,
+               first_channel, first_seen, last_tested, fail_count
+        FROM proxies WHERE status = ? ORDER BY pinned DESC, latency_ms ASC
+        """,
+        (status,),
+    ).fetchall()
+    return [
+        ProxyRow(
+            id=row["id"],
+            identity=row["identity"],
+            raw_uri=row["raw_uri"],
+            protocol=row["protocol"],
+            address=row["address"],
+            port=row["port"],
+            remark=row["remark"],
+            transport=row["transport"],
+            security=row["security"],
+            status=row["status"],
+            latency_ms=row["latency_ms"],
+            speed_kbps=row["speed_kbps"],
+            country_code=row["country_code"],
+            pinned=bool(row["pinned"]),
+            first_channel=row["first_channel"],
+            first_seen=row["first_seen"],
+            last_tested=row["last_tested"],
+            fail_count=row["fail_count"],
+        )
+        for row in rows
+    ]

@@ -243,6 +243,7 @@ T8 (pure parser) and the T9→T10 engine pair are independent and may be built i
 - **Not doing:** no stage-c speed test (T24); no geo call; no persistence.
 
 ### T11 — Manual scan orchestration + proxy upsert/dedup  *(chunk A7, part 1)*
+- **Status:** DONE (orchestration headless-verified; real end-to-end at GATE 1)
 - **Objective:** The scheduler's manual-scan path: acquire the single-scan lock, read each enabled
   channel's history since `last_scanned`, run parser→engine→repo dedup-upsert, and update channel
   bookkeeping. The scheduler is the only orchestrator of parse→test→persist.

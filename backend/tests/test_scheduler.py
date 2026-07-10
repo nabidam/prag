@@ -1,0 +1,441 @@
+"""Drives `app.scheduler.loop.Scheduler.run_scan()` headlessly (T11).
+
+Two seams are faked, per CONVENTIONS ("engine gets thin tests with the
+subprocess faked at the seam") and this task's instructions:
+- `TelegramService.iter_history` -> a duck-typed fake returning canned
+  message texts (built from the T8 parser fixtures in conftest.py), never
+  touching the network.
+- `app.scheduler.loop.test_configs` -> monkeypatched to return canned
+  `TestResult`s (some working, some dead), never spawning real xray or
+  hitting the network.
+
+The DB is the real T0-initialized sqlite (via `db_conn`/`db_path`
+fixtures), so the orchestration (lock, dedup-upsert, channel bookkeeping,
+parse->test->persist wiring) is exercised against real SQL, not mocks.
+
+Deferred to DEMO GATE 1 (T14): a genuine end-to-end run against a real
+Telegram channel's real history, tested over real xray to a real working
+proxy. That real known-good path is out of scope here.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import sqlite3
+import time
+from pathlib import Path
+
+import pytest
+
+from app.pool import repo
+from app.scheduler import loop as scheduler_loop
+from app.scheduler.loop import Scheduler
+from app.testing.engine import TestResult as EngineTestResult
+
+
+class FakeTelegramService:
+    """Duck-typed stand-in for `TelegramService` — only `iter_history`, the
+    one method `Scheduler.run_scan()` calls on it.
+    """
+
+    def __init__(self) -> None:
+        self.history: dict[int, list[str]] = {}
+        self.calls: list[tuple[int, int | None]] = []
+        self.fail_for: set[int] = set()
+        self._block_event: asyncio.Event | None = None
+
+    def block_on(self, event: asyncio.Event) -> None:
+        """Make every `iter_history` call await `event` before returning —
+        used to hold a scan "in flight" so a second `run_scan()` can be
+        driven against a live lock.
+        """
+        self._block_event = event
+
+    async def iter_history(self, channel_id: int, since: int | None) -> list[str]:
+        self.calls.append((channel_id, since))
+        if self._block_event is not None:
+            await self._block_event.wait()
+        if channel_id in self.fail_for:
+            raise RuntimeError("simulated telegram failure")
+        return self.history.get(channel_id, [])
+
+
+def _seed_channel(
+    conn: sqlite3.Connection, channel_id: int, title: str, *, enabled: bool = True
+) -> None:
+    seed = repo.ChannelSeed(
+        id=channel_id, username=None, title=title, type="channel", member_count=1
+    )
+    repo.upsert_channels(conn, [seed])
+    repo.set_channel_enabled(conn, channel_id, enabled)
+
+
+def _proxy_count(conn: sqlite3.Connection) -> int:
+    row = conn.execute("SELECT COUNT(*) AS n FROM proxies").fetchone()
+    return int(row["n"])
+
+
+def _configs_found(conn: sqlite3.Connection, channel_id: int) -> int:
+    row = conn.execute(
+        "SELECT configs_found FROM channels WHERE id = ?", (channel_id,)
+    ).fetchone()
+    return int(row["configs_found"])
+
+
+def _last_scanned(conn: sqlite3.Connection, channel_id: int) -> int | None:
+    row = conn.execute("SELECT last_scanned FROM channels WHERE id = ?", (channel_id,)).fetchone()
+    return row["last_scanned"]
+
+
+def _all_working_fake_test_configs(
+    monkeypatch: pytest.MonkeyPatch, *, dead_identities: set[str] | None = None
+) -> None:
+    dead = dead_identities or set()
+
+    async def fake_test_configs(
+        configs: object,
+        *,
+        xray_bin: Path,
+        test_workers: int,
+        connect_timeout_s: float,
+        probe_timeout_s: float,
+        probe_url: str,
+    ) -> list[EngineTestResult]:
+        results = []
+        for cfg in configs:  # type: ignore[attr-defined]
+            if cfg.identity in dead:
+                results.append(
+                    EngineTestResult(
+                        identity=cfg.identity, status="dead", latency_ms=None, resolved_ip=None
+                    )
+                )
+            else:
+                results.append(
+                    EngineTestResult(
+                        identity=cfg.identity,
+                        status="working",
+                        latency_ms=42,
+                        resolved_ip="203.0.113.1",
+                    )
+                )
+        return results
+
+    monkeypatch.setattr(scheduler_loop, "test_configs", fake_test_configs)
+
+
+# --- AC bullet 1: inserts working rows + updates channel bookkeeping -----
+
+
+async def test_run_scan_inserts_working_rows_and_updates_channel_bookkeeping(
+    db_conn: sqlite3.Connection,
+    db_path: Path,
+    vmess_uri: str,
+    vless_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _seed_channel(db_conn, 1001, "Channel A")
+    _seed_channel(db_conn, 2002, "Channel B")
+    telegram = FakeTelegramService()
+    telegram.history = {1001: [f"free proxy:\n{vmess_uri}"], 2002: [f"more:\n{vless_uri}"]}
+    _all_working_fake_test_configs(monkeypatch)
+
+    before_a = _last_scanned(db_conn, 1001)
+    before_b = _last_scanned(db_conn, 2002)
+    assert before_a is None
+    assert before_b is None
+    assert _proxy_count(db_conn) == 0
+
+    scheduler = Scheduler(telegram, db_conn, xray_bin=Path("/fake/xray"))  # type: ignore[arg-type]
+    result = await scheduler.run_scan()
+
+    assert result.started is True
+    assert result.channels_scanned == 2
+    assert result.configs_parsed == 2
+    assert result.working == 2
+    assert result.proxies_inserted == 2
+
+    # Working rows were inserted (before/after: 0 -> 2).
+    assert _proxy_count(db_conn) == 2
+    rows = db_conn.execute("SELECT identity, status, raw_uri FROM proxies ORDER BY id").fetchall()
+    assert all(row["status"] == "working" for row in rows)
+
+    # Channel bookkeeping: last_scanned advanced, configs_found bumped.
+    after_a = _last_scanned(db_conn, 1001)
+    after_b = _last_scanned(db_conn, 2002)
+    assert after_a is not None and after_a > 0
+    assert after_b is not None and after_b > 0
+    assert _configs_found(db_conn, 1001) == 1
+    assert _configs_found(db_conn, 2002) == 1
+
+
+async def test_run_scan_only_persists_working_not_dead(
+    db_conn: sqlite3.Connection,
+    db_path: Path,
+    vmess_uri: str,
+    vless_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _seed_channel(db_conn, 1001, "Channel A")
+    telegram = FakeTelegramService()
+    telegram.history = {1001: [f"{vmess_uri}\n{vless_uri}"]}
+    from app.parser.extract import extract_configs
+
+    dead_identity = extract_configs(vless_uri)[0].identity
+    _all_working_fake_test_configs(monkeypatch, dead_identities={dead_identity})
+
+    scheduler = Scheduler(telegram, db_conn, xray_bin=Path("/fake/xray"))  # type: ignore[arg-type]
+    result = await scheduler.run_scan()
+
+    assert result.working == 1
+    assert result.dead == 1
+    assert result.proxies_inserted == 1
+    assert _proxy_count(db_conn) == 1
+    # configs_found still counts BOTH sightings (parsed, not "tested working").
+    assert _configs_found(db_conn, 1001) == 2
+
+
+# --- AC bullet 2: same identity across two channels -> exactly one row ---
+
+
+async def test_same_identity_in_two_channels_yields_exactly_one_proxy_row(
+    db_conn: sqlite3.Connection,
+    db_path: Path,
+    vless_uri: str,
+    vless_uri_same_endpoint_reordered: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _seed_channel(db_conn, 1001, "Channel A")
+    _seed_channel(db_conn, 2002, "Channel B")
+    telegram = FakeTelegramService()
+    # Same endpoint (same identity), different remark/param order — must
+    # still collapse to the same identity (T8 dedup guarantee) and, in
+    # turn, to exactly one proxy row.
+    telegram.history = {
+        1001: [vless_uri],
+        2002: [vless_uri_same_endpoint_reordered],
+    }
+    _all_working_fake_test_configs(monkeypatch)
+
+    scheduler = Scheduler(telegram, db_conn, xray_bin=Path("/fake/xray"))  # type: ignore[arg-type]
+    result = await scheduler.run_scan()
+
+    from app.parser.extract import extract_configs
+
+    identity = extract_configs(vless_uri)[0].identity
+    assert extract_configs(vless_uri_same_endpoint_reordered)[0].identity == identity
+
+    # Exactly ONE proxy row for the shared identity.
+    rows = db_conn.execute(
+        "SELECT COUNT(*) AS n FROM proxies WHERE identity = ?", (identity,)
+    ).fetchall()
+    assert rows[0]["n"] == 1
+    assert _proxy_count(db_conn) == 1
+
+    # configs_found reflects BOTH sightings (one per channel), even though
+    # they collapsed to a single proxy row.
+    assert result.configs_parsed == 2
+    assert _configs_found(db_conn, 1001) == 1
+    assert _configs_found(db_conn, 2002) == 1
+
+    # first_channel is the first-seen channel (stable id order: 1001 first).
+    row = db_conn.execute(
+        "SELECT first_channel FROM proxies WHERE identity = ?", (identity,)
+    ).fetchone()
+    assert row["first_channel"] == 1001
+
+
+# --- AC bullet 3: a second concurrent scan is a no-op/queued -------------
+
+
+async def test_second_run_scan_while_one_is_running_is_queued_not_concurrent(
+    db_conn: sqlite3.Connection,
+    db_path: Path,
+    vmess_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _seed_channel(db_conn, 1001, "Channel A")
+    telegram = FakeTelegramService()
+    telegram.history = {1001: [vmess_uri]}
+    _all_working_fake_test_configs(monkeypatch)
+
+    block = asyncio.Event()
+    telegram.block_on(block)
+
+    scheduler = Scheduler(telegram, db_conn, xray_bin=Path("/fake/xray"))  # type: ignore[arg-type]
+
+    assert scheduler.is_scanning is False
+    first_task = asyncio.create_task(scheduler.run_scan())
+    # Deterministically wait until the first scan has actually reached (and
+    # is blocked inside) `iter_history`, rather than guessing a sleep(0)
+    # count — the two `asyncio.to_thread` repo calls ahead of it in
+    # `_run_scan_locked` have real (if small) thread-pool scheduling
+    # latency, so a fixed number of sleep(0)s would be flaky.
+    for _ in range(1000):
+        if telegram.calls:
+            break
+        await asyncio.sleep(0)
+    else:
+        pytest.fail("first scan never reached the blocked telegram call")
+    assert scheduler.is_scanning is True
+
+    second_result = await scheduler.run_scan()
+
+    # The second call did NOT run: no scan body, no telegram/test/persist.
+    assert second_result.started is False
+    assert scheduler.is_queued is True
+    assert len(telegram.calls) == 1  # only the first scan's channel read happened
+
+    block.set()
+    first_result = await first_task
+
+    assert first_result.started is True
+    assert first_result.proxies_inserted == 1
+    assert scheduler.is_scanning is False
+    # Only one proxy row exists — the "second" call never touched anything.
+    assert _proxy_count(db_conn) == 1
+
+
+async def test_run_scan_with_no_enabled_channels_is_a_started_noop(
+    db_conn: sqlite3.Connection, db_path: Path
+) -> None:
+    _seed_channel(db_conn, 1001, "Channel A", enabled=False)
+    telegram = FakeTelegramService()
+
+    scheduler = Scheduler(telegram, db_conn, xray_bin=Path("/fake/xray"))  # type: ignore[arg-type]
+    result = await scheduler.run_scan()
+
+    assert result.started is True
+    assert result.channels_scanned == 0
+    assert _proxy_count(db_conn) == 0
+    assert telegram.calls == []
+
+
+async def test_run_scan_skips_channel_whose_history_read_fails(
+    db_conn: sqlite3.Connection,
+    db_path: Path,
+    vmess_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _seed_channel(db_conn, 1001, "Broken Channel")
+    _seed_channel(db_conn, 2002, "Good Channel")
+    telegram = FakeTelegramService()
+    telegram.history = {2002: [vmess_uri]}
+    telegram.fail_for = {1001}
+    _all_working_fake_test_configs(monkeypatch)
+
+    scheduler = Scheduler(telegram, db_conn, xray_bin=Path("/fake/xray"))  # type: ignore[arg-type]
+    result = await scheduler.run_scan()
+
+    # The whole scan does not blow up because one channel's read failed.
+    assert result.started is True
+    assert result.channels_scanned == 1
+    assert result.working == 1
+    assert _proxy_count(db_conn) == 1
+
+    # The broken channel's bookkeeping is untouched (so a retry next scan
+    # reads from the same `last_scanned`, not silently skipping history).
+    assert _last_scanned(db_conn, 1001) is None
+    assert _configs_found(db_conn, 1001) == 0
+    # The good channel's bookkeeping still updated normally.
+    assert _last_scanned(db_conn, 2002) is not None
+    assert _configs_found(db_conn, 2002) == 1
+
+
+# --- repo-level: upsert_working_proxies dedup semantics directly ---------
+
+
+def test_upsert_working_proxies_preserves_first_channel_on_conflict(db_path: Path) -> None:
+    from app import db as db_module
+
+    conn = db_module.open_db(db_path)
+    try:
+        _seed_channel(conn, 1001, "Channel A")
+        _seed_channel(conn, 2002, "Channel B")
+        now = int(time.time())
+        first = repo.ProxyUpsert(
+            identity="id-1",
+            raw_uri="vless://uuid@host:443",
+            protocol="vless",
+            address="host",
+            port=443,
+            remark=None,
+            transport="tcp",
+            security="none",
+            latency_ms=100,
+            first_channel=1001,
+            first_seen=now,
+            last_tested=now,
+        )
+        inserted_first = repo.upsert_working_proxies(conn, [first])
+        assert inserted_first == 1
+
+        later = now + 60
+        repeat = repo.ProxyUpsert(
+            identity="id-1",
+            raw_uri="vless://uuid@host:443",
+            protocol="vless",
+            address="host",
+            port=443,
+            remark=None,
+            transport="tcp",
+            security="none",
+            latency_ms=55,
+            first_channel=2002,  # a different channel saw it the second time
+            first_seen=later,
+            last_tested=later,
+        )
+        inserted_second = repo.upsert_working_proxies(conn, [repeat])
+        assert inserted_second == 0
+
+        rows = conn.execute("SELECT * FROM proxies WHERE identity = 'id-1'").fetchall()
+        assert len(rows) == 1
+        row = rows[0]
+        # first_channel/first_seen stay from the FIRST insert (ECg-1).
+        assert row["first_channel"] == 1001
+        assert row["first_seen"] == now
+        # latency_ms/last_tested were refreshed by the repeat.
+        assert row["latency_ms"] == 55
+        assert row["last_tested"] == later
+    finally:
+        conn.close()
+
+
+def test_list_proxies_defaults_to_working_status(db_path: Path) -> None:
+    from app import db as db_module
+
+    conn = db_module.open_db(db_path)
+    try:
+        now = int(time.time())
+        repo.upsert_working_proxies(
+            conn,
+            [
+                repo.ProxyUpsert(
+                    identity="id-working",
+                    raw_uri="vless://uuid@host:443",
+                    protocol="vless",
+                    address="host",
+                    port=443,
+                    remark=None,
+                    transport="tcp",
+                    security="none",
+                    latency_ms=10,
+                    first_channel=None,
+                    first_seen=now,
+                    last_tested=now,
+                )
+            ],
+        )
+        conn.execute(
+            "INSERT INTO proxies (identity, raw_uri, protocol, address, port, status, first_seen) "
+            "VALUES ('id-dead', 'vless://uuid@dead:443', 'vless', 'dead', 443, 'dead', ?)",
+            (now,),
+        )
+        conn.commit()
+
+        rows = repo.list_proxies(conn)
+
+        assert len(rows) == 1
+        assert rows[0].identity == "id-working"
+        assert rows[0].status == "working"
+    finally:
+        conn.close()
