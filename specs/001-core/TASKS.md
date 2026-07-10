@@ -287,6 +287,7 @@ T8 (pure parser) and the T9→T10 engine pair are independent and may be built i
 - **Not doing:** no query params beyond default (T20); no WS.
 
 ### T13 — Proxies page S1: subscription bar + polled table  *(chunk A7, part 3)*
+- **Status:** DONE (S1 driven headless via faked scan — Testing X/Y + working rows captured; real end-to-end at GATE 1)
 - **Objective:** The S1 dashboard: subscription bar (copy + export), a plain proxy table, and a
   polled status line standing in for the StatusStrip until B1. Wire Scan-now from S2.
 - **Inputs:** UX S1 + F1 steps 6–8, DESIGN.md (mono/tabular numerics), ECg-2/3.

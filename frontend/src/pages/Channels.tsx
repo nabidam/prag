@@ -1,13 +1,13 @@
 // pages/Channels.tsx — S2 (manage which Telegram channels/groups are
 // scanned). Header actions, the channel table, and every state UX.md S2
-// defines (loading/seeding, no-dialogs ECg-4, error). Scan now/Backfill
-// render in their disabled state (wired in T13/T26 per TASKS.md T7 "Not
-// doing") — Refresh dialogs is the only functional header action this task.
+// defines (loading/seeding, no-dialogs ECg-4, error). Scan now is wired
+// here (T13, POST /api/scan via lib/api.ts's useStartScan); Backfill stays
+// disabled until T26 per TASKS.md T7/T13 "Not doing".
 
 import { useEffect, useState } from "react";
 
 import ChannelTable from "@/components/ChannelTable";
-import { ApiError, useChannels, useRefreshChannels, useToggleChannel } from "@/lib/api";
+import { ApiError, useChannels, useRefreshChannels, useStartScan, useToggleChannel } from "@/lib/api";
 
 // DESIGN.md §5 button states, reused across the three header actions —
 // duplicated (not imported) from LoginSteps.tsx's equivalent constants since
@@ -35,10 +35,20 @@ export default function Channels() {
   const channelsQuery = useChannels();
   const refreshChannels = useRefreshChannels();
   const toggleChannel = useToggleChannel();
+  const startScan = useStartScan();
   const [savingIds, setSavingIds] = useState<Set<number>>(new Set());
   const [floodWaitSeconds, setFloodWaitSeconds] = useState<number | undefined>(undefined);
   const countdown = useCountdown(floodWaitSeconds);
   const isFloodWaiting = floodWaitSeconds !== undefined && countdown > 0;
+  // Inline confirmation of the POST /api/scan result (T13 AC: "on 202 it
+  // should reflect started/queued — a toast or inline state"). Inline
+  // chosen over a toast: this page has no toast infrastructure yet
+  // (SubscriptionBar.tsx's is local to that file, T13 doc comment) and the
+  // real-time follow-through (status advancing) is S1's job, not this
+  // banner's — it just confirms the click landed. No auto-dismiss timer:
+  // it simply gets replaced by the next scan click, same as the FloodWait
+  // banner below being driven by its own state.
+  const [scanMessage, setScanMessage] = useState<string | undefined>(undefined);
 
   function handleRefresh() {
     setFloodWaitSeconds(undefined);
@@ -51,6 +61,22 @@ export default function Channels() {
         if (err instanceof ApiError && err.code === "flood_wait" && err.retryAfter !== undefined) {
           setFloodWaitSeconds(err.retryAfter);
         }
+      },
+    });
+  }
+
+  function handleScanNow() {
+    setScanMessage(undefined);
+    startScan.mutate(undefined, {
+      onSuccess: (data) => {
+        setScanMessage(
+          data.status === "queued"
+            ? "Scan queued — a scan is already running."
+            : "Scan started — see the Proxies page for progress.",
+        );
+      },
+      onError: (err) => {
+        setScanMessage(err instanceof ApiError ? err.message : "Could not start scan.");
       },
     });
   }
@@ -107,14 +133,24 @@ export default function Channels() {
           <button
             type="button"
             className={PRIMARY_BUTTON}
-            disabled
-            aria-disabled="true"
-            title="Scan now lands in a later update"
+            onClick={handleScanNow}
+            disabled={startScan.isPending}
+            aria-busy={startScan.isPending}
           >
-            Scan now
+            {startScan.isPending ? "Starting…" : "Scan now"}
           </button>
         </div>
       </header>
+
+      {scanMessage && (
+        <div
+          role="status"
+          aria-live="polite"
+          className="rounded-md border border-border bg-surface-raised px-4 py-3 text-label text-foreground"
+        >
+          {scanMessage}
+        </div>
+      )}
 
       {isFloodWaiting && (
         <div

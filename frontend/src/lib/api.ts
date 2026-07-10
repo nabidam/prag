@@ -256,3 +256,136 @@ export function useRefreshChannels(): UseMutationResult<ChannelRefreshResult, Ap
     },
   });
 }
+
+// ---------------------------------------------------------------------------
+// Scans / proxies / subscription (ARCH §4 "Scans"/"Proxies / pool"/
+// "Subscription output" tables; S1 Proxies page + S2 Scan-now wiring,
+// TASKS.md T13). Shapes defined here rather than lib/types.ts, same
+// convention T5/T7 set above.
+
+/** One `GET /api/proxies` row — mirrors `ProxyResponse` (backend
+ * api/models.py) field-for-field. `raw_uri` is present because the backend
+ * always includes it (ARCH §9), even though this task's read-only table
+ * doesn't render it — row-level copy/QR actions are T21 scope. */
+export interface Proxy {
+  id: number;
+  protocol: "vmess" | "vless" | "trojan" | "ss";
+  address: string;
+  port: number;
+  remark: string | null;
+  transport: string | null;
+  security: string | null;
+  status: "untested" | "working" | "dead" | "blacklisted";
+  latency_ms: number | null;
+  speed_kbps: number | null;
+  country_code: string | null;
+  pinned: boolean;
+  first_channel_title: string | null;
+  last_tested: number | null;
+  raw_uri: string;
+}
+
+/** `GET /api/scan/status` response — mirrors `ScanStatusResponse`. */
+export interface ScanStatus {
+  state: "idle" | "scanning" | "testing" | "revalidating" | "backfilling";
+  channel: number | null;
+  tested: number;
+  total: number;
+  next_scan_at: number | null;
+  flood_wait_until: number | null;
+}
+
+/** `POST /api/scan` response. */
+export interface ScanStartResult {
+  status: "started" | "queued";
+}
+
+const PROXIES_KEY = ["proxies"] as const;
+const SCAN_STATUS_KEY = ["scan", "status"] as const;
+
+/** GET /api/proxies — S1's table source (default-and-only view at T13,
+ * `status=working`; query-param filtering/sorting is T20 scope). `polling`
+ * is opt-in and driven by the caller's own `useScanStatus()` read (see
+ * below) — while a scan is active the caller passes `polling: true` so
+ * working rows appear here as they resolve (T13's poll-refresh stand-in
+ * for the `proxy_upsert` WS push T16 adds); once the scan status read goes
+ * back to `idle` the caller stops polling. */
+export function useProxies(options?: { polling?: boolean }): UseQueryResult<Proxy[], ApiError> {
+  return useQuery({
+    queryKey: PROXIES_KEY,
+    queryFn: () => apiFetch<Proxy[]>("/api/proxies"),
+    refetchInterval: options?.polling ? 1000 : false,
+  });
+}
+
+/** GET /api/scan/status — the T13 polled stand-in for the live StatusStrip
+ * (T16 replaces this with a WS `status` push; AppShell's StatusStrip slot
+ * stays empty until then, ARCH §5). Polls every ~1s while a scan is active
+ * (any state other than `idle`) and stops once it settles back to `idle` —
+ * `useStartScan`'s `onSuccess` invalidates this query so a fresh POST
+ * always resumes the poll immediately even from a fully-stopped interval. */
+export function useScanStatus(): UseQueryResult<ScanStatus, ApiError> {
+  return useQuery({
+    queryKey: SCAN_STATUS_KEY,
+    queryFn: () => apiFetch<ScanStatus>("/api/scan/status"),
+    refetchInterval: (query) => (query.state.data?.state !== "idle" ? 1000 : false),
+  });
+}
+
+/** POST /api/scan — "Scan now" (S2 primary action; also S1's ECg-3
+ * empty-state CTA, UX.md S1 states). `202 {status:"started"|"queued"}` —
+ * `queued` when the single-scan lock is already held (ARCH §4/FR-20).
+ * Invalidates `scan/status` so the poll above picks the running scan up on
+ * its very next tick regardless of which screen fired the mutation. */
+export function useStartScan(): UseMutationResult<ScanStartResult, ApiError, void> {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: () => apiFetch<ScanStartResult>("/api/scan", { method: "POST" }),
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: SCAN_STATUS_KEY });
+    },
+  });
+}
+
+/** The absolute `/sub` URL the user pastes into a v2rayNG-style client (F1
+ * step 8, ARCH §4 `GET /sub`). Not a query hook — `/sub`'s body is fetched
+ * by the *subscription client*, never by this app; the frontend only ever
+ * needs the URL string itself to display/copy, so this is a plain builder,
+ * not a REST call. */
+export function subscriptionUrl(): string {
+  return `${window.location.origin}/sub`;
+}
+
+/** Like `apiFetch`, but for the one non-JSON success body this file talks
+ * to (`GET /api/export` returns `text/plain`) — the ARCH §7 error envelope
+ * is still JSON on failure, so the error-parsing branch is shared logic,
+ * duplicated here rather than generalizing `apiFetch<T>` into a
+ * content-type-switching function for a single caller. */
+async function apiFetchText(path: string): Promise<string> {
+  const res = await fetch(path);
+  if (!res.ok) {
+    let envelope: ApiErrorEnvelope | undefined;
+    try {
+      envelope = (await res.json()) as ApiErrorEnvelope;
+    } catch {
+      envelope = undefined;
+    }
+    if (envelope?.error) {
+      throw new ApiError(res.status, envelope.error.code, envelope.error.message, envelope.error.retry_after);
+    }
+    throw new ApiError(res.status, "unknown_error", res.statusText || "Request failed");
+  }
+  return res.text();
+}
+
+/** GET /api/export?format=txt — plain newline-joined `raw_uri`s (ARCH §4),
+ * backing SubscriptionBar's Export menu ("download .txt" / "copy all").
+ * Modeled as a mutation (not a query): it's a one-off user-triggered
+ * action producing a value to hand to a Blob download or the clipboard,
+ * not cached server state to render — same "no fetch in components" rule
+ * (CONVENTIONS.md), just via the other TanStack Query primitive. */
+export function useExportText(): UseMutationResult<string, ApiError, void> {
+  return useMutation({
+    mutationFn: () => apiFetchText("/api/export?format=txt"),
+  });
+}
