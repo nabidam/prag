@@ -9,7 +9,8 @@ ARCH §2 boundary rule (`api/*` calls it; it never imports Telethon itself).
 T4 adds the `/api/auth/*` router plus its typed-exception-to-HTTP handlers
 (`api/routes.py` — Starlette only reads exception handlers off this
 top-level app, not per-router, hence `register_exception_handlers` is
-called here rather than inside `routes.py` alone).
+called here rather than inside `routes.py` alone). T6 adds the
+`/api/channels/*` router the same way.
 """
 
 from __future__ import annotations
@@ -25,7 +26,7 @@ from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 
 from app import db
-from app.api.routes import register_exception_handlers
+from app.api.routes import channels_router, register_exception_handlers
 from app.api.routes import router as auth_router
 from app.config import get_settings
 from app.telegram.client import TelegramService
@@ -59,6 +60,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
 
 app = FastAPI(title="Proxy Pool Dashboard", lifespan=lifespan)
 app.include_router(auth_router)
+app.include_router(channels_router)
 register_exception_handlers(app)
 
 

@@ -147,6 +147,7 @@ T8 (pure parser) and the T9→T10 engine pair are independent and may be built i
 - **Not doing:** no channel content; phone-prefill-on-relogin deferred to T27.
 
 ### T6 — Channels backend: seed dialogs + routes  *(chunk A4, part 1)*
+- **Status:** DONE (real dialog seeding verified at GATE 1; routes+upsert+toggle-preservation headless-verified)
 - **Objective:** Seed `channels` from the account's dialogs on first login and on refresh, and
   expose the channels REST contract; existing toggles untouched on refresh.
 - **Inputs:** ARCH §4 channels table, §2 (serial per account), FR-2/7/24.

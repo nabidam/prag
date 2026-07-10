@@ -5,9 +5,9 @@ boundary rule: `api/*` never imports Telethon or subprocess code — it calls
 this module's `TelegramService` instead, held on `app.state`).
 
 T3 scope: phone -> code -> optional 2FA password login, session persistence
-at `SESSION_PATH`, and auth status. `list_dialogs` (T6), live-forward /
-backfill (T17/T26), and `session_expired`/`flood_wait` WS events (T27) are
-later chunks — not built here.
+at `SESSION_PATH`, and auth status. T6 adds `list_dialogs` (channel/group
+seeding). Live-forward / backfill (T17/T26) and `session_expired`/
+`flood_wait` WS events (T27) are later chunks — not built here.
 """
 
 from __future__ import annotations
@@ -103,6 +103,24 @@ class AuthStatus:
 
     authenticated: bool
     phone: str | None = None
+
+
+@dataclass(frozen=True)
+class DialogInfo:
+    """One channel/group dialog (ARCH §3 `channels` columns, sans the DB-only
+    ones `enabled`/`last_scanned`/`configs_found`/`created_at` the repo owns).
+
+    Plain data — no Telethon type leaks past this module (ARCH §2 boundary
+    rule). `pool/repo.py` maps this into its own upsert-input shape so it
+    never has to import `telegram/client.py` (ARCH §6 dependency graph has
+    no `pool -> telegram` edge).
+    """
+
+    id: int
+    username: str | None
+    title: str
+    type: Literal["channel", "group"]
+    member_count: int | None
 
 
 class TelegramService:
@@ -205,6 +223,41 @@ class TelegramService:
         if not authenticated:
             return AuthStatus(authenticated=False)
         return AuthStatus(authenticated=True, phone=self._phone)
+
+    async def list_dialogs(self) -> list[DialogInfo]:
+        """Fetch the account's channel/group dialogs (ARCH §4 channels seed).
+
+        Serialized under the same lock as every other Telethon call — ARCH
+        §1/§2 "Telegram serial (one Telethon client, one lock)". Private 1:1
+        chats are skipped: they have no slot in the `channels` table's
+        `type` CHECK constraint (ARCH §3) and aren't a proxy-config source.
+        """
+        async with self._lock:
+            client = await self._get_client()
+            try:
+                dialogs = await client.get_dialogs()
+            except FloodWaitError as exc:
+                raise FloodWait(retry_after=exc.seconds) from exc
+            result: list[DialogInfo] = []
+            for dialog in dialogs:
+                dialog_type: Literal["channel", "group"]
+                if dialog.is_group:
+                    dialog_type = "group"
+                elif dialog.is_channel:
+                    dialog_type = "channel"
+                else:
+                    continue
+                entity = dialog.entity
+                result.append(
+                    DialogInfo(
+                        id=dialog.id,
+                        username=getattr(entity, "username", None),
+                        title=dialog.title,
+                        type=dialog_type,
+                        member_count=getattr(entity, "participants_count", None),
+                    )
+                )
+            return result
 
     async def logout(self) -> None:
         """Log out server-side, drop the local client, delete the session.

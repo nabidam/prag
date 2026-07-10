@@ -9,6 +9,7 @@ system; `routes.py` never inspects raw dicts itself.
 from __future__ import annotations
 
 import re
+from typing import Literal
 
 from pydantic import BaseModel, field_validator
 
@@ -71,3 +72,44 @@ class AuthStatusResponse(BaseModel):
 
     authenticated: bool
     phone: str | None = None
+
+
+class ChannelResponse(BaseModel):
+    """One `channels` row — the `GET /api/channels` item shape (ARCH §4)."""
+
+    id: int
+    username: str | None = None
+    title: str
+    type: Literal["channel", "group"]
+    member_count: int | None = None
+    enabled: bool
+    last_scanned: int | None = None
+    configs_found: int
+
+
+class ChannelPatchRequest(BaseModel):
+    """`PATCH /api/channels/{id}` body (ARCH §4)."""
+
+    enabled: bool
+
+
+class ChannelPatchResponse(BaseModel):
+    """`PATCH /api/channels/{id}` response shape (ARCH §4)."""
+
+    id: int
+    enabled: bool
+
+
+class ChannelRefreshResponse(BaseModel):
+    """`POST /api/channels/refresh` response shape (ARCH §4).
+
+    ARCH §4 specifies `{added: number, channels: [...]}` without pinning
+    down whether `channels` is the newly-added subset or the full post-
+    refresh list. Simplest reading that matches `channels: [...]` having
+    the same item shape as `GET /api/channels`: it's the full list, so the
+    frontend can refresh its table straight from this response without an
+    immediate follow-up GET.
+    """
+
+    added: int
+    channels: list[ChannelResponse]
