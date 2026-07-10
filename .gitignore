@@ -1,0 +1,10 @@
+data/
+*.db
+*.session
+.env
+secrets/
+__pycache__/
+*.egg-info/
+.venv/
+node_modules/
+dist/

@@ -1,0 +1,46 @@
+"""Environment / deploy-time configuration (ARCHITECTURE.md §8, tier 1).
+
+The second tier — runtime/user-tunable `settings` table — is owned by
+`pool/repo.py` (all SQL lives there); this module only owns the env tier.
+"""
+
+from __future__ import annotations
+
+import os
+from dataclasses import dataclass
+from functools import lru_cache
+from pathlib import Path
+
+
+@dataclass(frozen=True)
+class Settings:
+    """Env-tier configuration, loaded once per process (ARCH §8)."""
+
+    bind_host: str
+    port: int
+    db_path: Path
+    session_path: Path
+    xray_bin: Path
+    geolite_db: Path
+    telegram_api_id: str | None
+    telegram_api_hash: str | None
+
+
+@lru_cache(maxsize=1)
+def get_settings() -> Settings:
+    """Read env-tier configuration with ARCH §8 defaults.
+
+    `telegram_api_id`/`telegram_api_hash` are read but not required here:
+    they become mandatory once `telegram/client.py` actually opens a
+    session (a later chunk) — this scaffold never touches Telegram.
+    """
+    return Settings(
+        bind_host=os.environ.get("BIND_HOST", "127.0.0.1"),
+        port=int(os.environ.get("PORT", "8000")),
+        db_path=Path(os.environ.get("DB_PATH", "./data/app.db")),
+        session_path=Path(os.environ.get("SESSION_PATH", "./secrets/session.session")),
+        xray_bin=Path(os.environ.get("XRAY_BIN", "./assets/xray-core")),
+        geolite_db=Path(os.environ.get("GEOLITE_DB", "./assets/GeoLite2-Country.mmdb")),
+        telegram_api_id=os.environ.get("TELEGRAM_API_ID"),
+        telegram_api_hash=os.environ.get("TELEGRAM_API_HASH"),
+    )

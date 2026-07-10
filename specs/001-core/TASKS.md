@@ -22,6 +22,7 @@ T8 (pure parser) and the T9→T10 engine pair are independent and may be built i
 ## Milestone A — Walking skeleton (kernel end-to-end, ugly-but-real)
 
 ### T0 — Backend scaffold + DB + config + health  *(chunk A1; Task 0 scaffold)*
+- **Status:** DONE
 - **Objective:** A runnable FastAPI process that idempotently creates the SQLite schema, seeds
   default settings, and answers a health check. No feature logic.
 - **Inputs:** ARCH §3 schema, §8 config tiers, FILE_STRUCTURE backend tree.
