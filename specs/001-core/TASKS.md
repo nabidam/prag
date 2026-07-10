@@ -66,6 +66,7 @@ T8 (pure parser) and the T9→T10 engine pair are independent and may be built i
 - **Not doing:** no router, no pages, no API calls yet.
 
 ### T2 — Router + AppShell + Sidebar + api client + health probe  *(chunk A2, part 2)*
+- **Status:** DONE
 - **Objective:** The app shell (sidebar + status-strip slot + outlet) with client-side routing and
   a typed fetch/Query layer proving backend connectivity.
 - **Inputs:** ARCH §5 component hierarchy, §4 health, UX global sidebar.
