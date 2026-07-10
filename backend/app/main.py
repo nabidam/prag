@@ -6,6 +6,10 @@ service serves API + static assets, no nginx) with an SPA fallback so
 client-side routes (e.g. /channels) resolve on a hard reload. T3 adds the
 owned Telegram service, constructed here and held on `app.state` per the
 ARCH §2 boundary rule (`api/*` calls it; it never imports Telethon itself).
+T4 adds the `/api/auth/*` router plus its typed-exception-to-HTTP handlers
+(`api/routes.py` — Starlette only reads exception handlers off this
+top-level app, not per-router, hence `register_exception_handlers` is
+called here rather than inside `routes.py` alone).
 """
 
 from __future__ import annotations
@@ -21,6 +25,8 @@ from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 
 from app import db
+from app.api.routes import register_exception_handlers
+from app.api.routes import router as auth_router
 from app.config import get_settings
 from app.telegram.client import TelegramService
 
@@ -52,6 +58,8 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
 
 
 app = FastAPI(title="Proxy Pool Dashboard", lifespan=lifespan)
+app.include_router(auth_router)
+register_exception_handlers(app)
 
 
 @app.get("/api/health")

@@ -109,6 +109,7 @@ T8 (pure parser) and the T9→T10 engine pair are independent and may be built i
 - **Not doing:** no routes yet (T4), no dialog seeding (T6), no phone-prefill-on-relogin (T27).
 
 ### T4 — Auth routes + Pydantic models  *(chunk A3, part 2)*
+- **Status:** DONE
 - **Objective:** The `/api/auth/*` REST surface exactly per contract, delegating to the telegram
   service, with request-body validation at the trust boundary.
 - **Inputs:** ARCH §4 auth table, §7 (trust boundary), VR-1/VR-2, EC-1/2/3.
