@@ -223,6 +223,7 @@ T8 (pure parser) and the T9→T10 engine pair are independent and may be built i
 - **Not doing:** no probing logic (T10), no persistence.
 
 ### T10 — Test engine (stage a/b, bounded pool)  *(chunk A6, part 2)*
+- **Status:** DONE (engine logic headless-verified; real known-good end-to-end at GATE 1)
 - **Objective:** A `Semaphore(N)`-bounded engine that, per config, runs stage-a connectivity+latency
   and stage-b HTTP probe via the local proxy, with timeout+hard-kill and guaranteed slot release.
 - **Inputs:** ARCH §2 (engine row), §7 (isolation), FR-13/14/15/16, EC-6/7, NFR-7/9.
