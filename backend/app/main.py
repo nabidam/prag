@@ -1,7 +1,9 @@
 """FastAPI application entrypoint.
 
-T0 scope only: lifespan-managed idempotent DB init (schema + seed) and a
-health check. No routes, Telegram, or static mount beyond that.
+T0 scope: lifespan-managed idempotent DB init (schema + seed) and a health
+check. T1 adds serving the built frontend (ARCHITECTURE.md §9 — one backend
+service serves API + static assets, no nginx) with an SPA fallback so
+client-side routes (e.g. /channels) resolve on a hard reload.
 """
 
 from __future__ import annotations
@@ -10,13 +12,19 @@ import asyncio
 import logging
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from pathlib import Path
 
-from fastapi import FastAPI
+from fastapi import FastAPI, HTTPException
+from fastapi.responses import FileResponse
+from fastapi.staticfiles import StaticFiles
 
 from app import db
 from app.config import get_settings
 
 logger = logging.getLogger(__name__)
+
+# repo_root/frontend/dist — built by `npm run build` (FILE_STRUCTURE.md).
+FRONTEND_DIST = Path(__file__).resolve().parent.parent.parent / "frontend" / "dist"
 
 
 @asynccontextmanager
@@ -39,6 +47,40 @@ app = FastAPI(title="Proxy Pool Dashboard", lifespan=lifespan)
 async def health() -> dict[str, bool]:
     """Liveness check — always ok once the process is serving requests."""
     return {"ok": True}
+
+
+# Static assets + SPA fallback are only wired up when a build exists — a
+# clean checkout without `npm run build` still runs the API (e.g. backend
+# pytest suite) without a StaticFiles directory-not-found error.
+if FRONTEND_DIST.is_dir():
+    app.mount(
+        "/assets",
+        StaticFiles(directory=FRONTEND_DIST / "assets"),
+        name="frontend-assets",
+    )
+
+    @app.get("/{full_path:path}")
+    async def spa_fallback(full_path: str) -> FileResponse:
+        """Serve the SPA shell for any browser route.
+
+        Unknown */api* or */ws* paths stay real 404s (JSON) — those are the
+        API's own error surface, never rewritten. Every other unmatched
+        path (client-side router state like /channels, /nope) gets
+        index.html so React Router can resolve it (ARCH §9 static-serve
+        decision).
+        """
+        if (
+            full_path == "api"
+            or full_path.startswith("api/")
+            or full_path == "ws"
+            or full_path.startswith("ws/")
+        ):
+            raise HTTPException(status_code=404, detail="Not Found")
+        return FileResponse(FRONTEND_DIST / "index.html")
+else:
+    logger.warning(
+        "frontend/dist not found at %s — run `npm run build`; API-only mode", FRONTEND_DIST
+    )
 
 
 if __name__ == "__main__":

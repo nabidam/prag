@@ -45,6 +45,7 @@ T8 (pure parser) and the T9→T10 engine pair are independent and may be built i
 - **Not doing:** no Telegram, no routes beyond health, no static mount.
 
 ### T1 — Frontend scaffold + design tokens + backend static serve  *(chunk A2, part 1)*
+- **Status:** DONE
 - **Objective:** A Vite+React+TS+Tailwind+shadcn app that builds to `frontend/dist`, is served by
   the backend, and applies DESIGN.md dark tokens. Blank page is fine.
 - **Inputs:** DESIGN.md token layer (SINGLE-SOURCE RULE), ARCH §9 static-serve decision.
