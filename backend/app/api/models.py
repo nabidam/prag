@@ -113,3 +113,55 @@ class ChannelRefreshResponse(BaseModel):
 
     added: int
     channels: list[ChannelResponse]
+
+
+class ScanStartResponse(BaseModel):
+    """`POST /api/scan` response shape (ARCH §4)."""
+
+    status: Literal["started", "queued"]
+
+
+class ScanStatusResponse(BaseModel):
+    """`GET /api/scan/status` response shape (ARCH §4):
+    `{state, channel?, tested, total, next_scan_at, flood_wait_until?}`.
+
+    ARCH §4 marks only `channel` and `flood_wait_until` with `?`
+    (absent-when-not-applicable); `next_scan_at` has no `?`, so it stays a
+    real (if currently always-`null`, T17 scope) key in the body rather
+    than being omitted. Because of that mix, this response deliberately
+    does NOT use `response_model_exclude_none` (unlike `AuthStatusResponse`)
+    — every field is always serialized, `null` where not yet applicable.
+    """
+
+    state: Literal["idle", "scanning", "testing", "revalidating", "backfilling"]
+    channel: int | None = None
+    tested: int
+    total: int
+    next_scan_at: int | None = None
+    flood_wait_until: int | None = None
+
+
+class ProxyResponse(BaseModel):
+    """One `proxies` row — the `GET /api/proxies` item shape (ARCH §4).
+
+    `raw_uri` is included verbatim (ARCH §9) so the frontend builds QR/copy
+    (M1, F2) without a round-trip. `first_channel_title` (a joined-in
+    string, not the raw `first_channel` id) is what ARCH §4 names in the
+    contract.
+    """
+
+    id: int
+    protocol: Literal["vmess", "vless", "trojan", "ss"]
+    address: str
+    port: int
+    remark: str | None = None
+    transport: str | None = None
+    security: str | None = None
+    status: Literal["untested", "working", "dead", "blacklisted"]
+    latency_ms: int | None = None
+    speed_kbps: int | None = None
+    country_code: str | None = None
+    pinned: bool
+    first_channel_title: str | None = None
+    last_tested: int | None = None
+    raw_uri: str

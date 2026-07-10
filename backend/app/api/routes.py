@@ -19,13 +19,17 @@ caught by the handlers below, which shape the frozen
 
 from __future__ import annotations
 
+import asyncio
+import base64
+import logging
 import sqlite3
+from collections.abc import Coroutine
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Literal
 
 from fastapi import APIRouter, FastAPI, Request
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, PlainTextResponse
 
 from app.api.models import (
     AuthStatusResponse,
@@ -36,8 +40,12 @@ from app.api.models import (
     CodeRequest,
     PasswordRequest,
     PhoneRequest,
+    ProxyResponse,
+    ScanStartResponse,
+    ScanStatusResponse,
 )
 from app.pool import repo
+from app.scheduler.loop import Scheduler
 from app.telegram.client import (
     CodeExpired,
     DialogInfo,
@@ -49,8 +57,12 @@ from app.telegram.client import (
     WrongPassword,
 )
 
+logger = logging.getLogger(__name__)
+
 router = APIRouter(prefix="/api/auth", tags=["auth"])
 channels_router = APIRouter(prefix="/api/channels", tags=["channels"])
+scan_router = APIRouter(prefix="/api", tags=["scan"])
+sub_router = APIRouter(tags=["subscription"])
 
 # VR-1/VR-2 validation errors on these fields reuse the same domain error
 # codes ARCH §4 documents for the Telegram-side rejection of the same field
@@ -206,6 +218,158 @@ async def patch_channel(
     if not existed:
         raise ChannelNotFound(channel_id)
     return ChannelPatchResponse(id=channel_id, enabled=body.enabled)
+
+
+# --- Scans / proxies / subscription (T12, ARCH §4) -------------------------
+#
+# T12's explicit endpoint list is POST /api/scan, GET /api/scan/status,
+# GET /api/proxies, GET /sub, GET /api/export — NOT `POST /api/backfill`
+# (ARCH §4 lists it in the same "Scans" table, but the scheduler's backfill
+# path doesn't exist yet; `scheduler/loop.py`'s own module docstring names
+# it T26 scope) and NOT `PATCH /api/proxies/{id}` (TASKS.md T20: pin/
+# blacklist + the repo filtering it depends on). Both are simplest read as
+# separate later tasks, not part of this chunk.
+
+
+def _scheduler(request: Request) -> Scheduler:
+    """Fetch the owned `Scheduler` off app state (ARCH §2 boundary rule —
+    scan orchestration only ever happens through this one service object;
+    this module never runs a scan inline or imports Telethon/subprocess).
+    """
+    scheduler: Scheduler = request.app.state.scheduler
+    return scheduler
+
+
+def _log_task_exception(task: asyncio.Task[Any]) -> None:
+    """Done-callback: a fire-and-forget background task's exception would
+    otherwise only surface as an unretrieved-exception warning at GC time
+    (ARCH §7 "never swallow silently") — log it here instead. The scan
+    itself already can't throw past `_test_one_config_safe`/the per-channel
+    try/except (ARCH §7 scheduler resilience), so this is a last-resort net
+    for anything genuinely unexpected.
+    """
+    if task.cancelled():
+        return
+    exc = task.exception()
+    if exc is not None:
+        logger.error("api.background_task_failed", exc_info=exc)
+
+
+def _fire_and_forget(request: Request, coro: Coroutine[Any, Any, Any]) -> None:
+    """Kick a scheduler coroutine as a background asyncio task so
+    `POST /api/scan` returns promptly (ARCH §4) instead of blocking the HTTP
+    response on the whole scan. A strong reference is kept in
+    `app.state.background_tasks` until the task finishes — asyncio only
+    weakly tracks fire-and-forget tasks otherwise, and a task can be
+    garbage-collected mid-flight.
+    """
+    tasks: set[asyncio.Task[Any]] = request.app.state.background_tasks
+    task = asyncio.create_task(coro)
+    tasks.add(task)
+    task.add_done_callback(tasks.discard)
+    task.add_done_callback(_log_task_exception)
+
+
+@scan_router.post("/scan", status_code=202)
+async def start_scan(request: Request) -> ScanStartResponse:
+    """`POST /api/scan` (ARCH §4 scans). Reads `scheduler.is_scanning`
+    BEFORE kicking the background task, with no `await` in between — that
+    is what makes the "started" vs "queued" read race-free under asyncio's
+    cooperative scheduling (same reasoning `Scheduler.run_scan()` itself
+    documents for its own lock check): nothing else can acquire/release the
+    single-scan lock between this read and `_fire_and_forget` scheduling
+    the task. The scheduler's own lock (not this route) is what actually
+    prevents two scans running concurrently (FR-20, "the scheduler already
+    enforces the lock") — this route only decides which status string to
+    report back, and still calls `run_scan()` unconditionally so the
+    scheduler's own `is_queued` bookkeeping stays accurate too.
+    """
+    await _require_session(request)
+    scheduler = _scheduler(request)
+    already_scanning = scheduler.is_scanning
+    _fire_and_forget(request, scheduler.run_scan())
+    return ScanStartResponse(status="queued" if already_scanning else "started")
+
+
+@scan_router.get("/scan/status")
+async def scan_status(request: Request) -> ScanStatusResponse:
+    """`GET /api/scan/status` (ARCH §4) — reads the scheduler's live
+    progress; no SQL, no session requirement (ARCH §4 lists no errors for
+    this endpoint). `next_scan_at` (the periodic timer, T17) and
+    `flood_wait_until` (in-scan FloodWait surfacing, a later chunk) are
+    always `None` at T12 — see `ScanStatusResponse` for why they're still
+    always included rather than omitted.
+    """
+    scheduler = _scheduler(request)
+    return ScanStatusResponse(
+        state=scheduler.state,
+        channel=scheduler.channel,
+        tested=scheduler.tested,
+        total=scheduler.total,
+        next_scan_at=None,
+        flood_wait_until=None,
+    )
+
+
+def _to_proxy_response(row: repo.ProxyRow) -> ProxyResponse:
+    return ProxyResponse(
+        id=row.id,
+        protocol=row.protocol,
+        address=row.address,
+        port=row.port,
+        remark=row.remark,
+        transport=row.transport,
+        security=row.security,
+        status=row.status,
+        latency_ms=row.latency_ms,
+        speed_kbps=row.speed_kbps,
+        country_code=row.country_code,
+        pinned=row.pinned,
+        first_channel_title=row.first_channel_title,
+        last_tested=row.last_tested,
+        raw_uri=row.raw_uri,
+    )
+
+
+@scan_router.get("/proxies")
+async def get_proxies(request: Request) -> list[ProxyResponse]:
+    """`GET /api/proxies` (ARCH §4) — default (and, at T12, only) view:
+    `status=working`. Query-param filtering/sorting (`protocol`, `country`,
+    `search`, `sort`, `dir`) is T20 scope (task's explicit "Not doing"), so
+    this route accepts none of them yet and always calls `repo.list_proxies`
+    with its default. All SQL stays in `pool/repo.py`.
+    """
+    conn = _db(request)
+    rows = repo.list_proxies(conn)
+    return [_to_proxy_response(row) for row in rows]
+
+
+@scan_router.get("/export")
+async def export_proxies(request: Request, format: Literal["txt"] = "txt") -> PlainTextResponse:
+    """`GET /api/export?format=txt` (ARCH §4) — plain newline-joined
+    `raw_uri`s (NOT base64, unlike `/sub`). `format` only ever validates to
+    `"txt"` at v1 (ARCH §4 lists no other export format); any other value
+    fails FastAPI/Pydantic query validation and is mapped to `400` by the
+    existing `RequestValidationError` handler below.
+    """
+    conn = _db(request)
+    rows = repo.list_proxies(conn)
+    body = "\n".join(row.raw_uri for row in rows)
+    return PlainTextResponse(body, media_type="text/plain")
+
+
+@sub_router.get("/sub")
+async def get_subscription(request: Request) -> PlainTextResponse:
+    """`GET /sub` (ARCH §4/§9) — TOP-LEVEL path, not under `/api`, because
+    v2rayNG/subscription clients fetch this URL directly. Base64 of the
+    newline-joined WORKING `raw_uri`s, re-served byte-for-byte verbatim
+    (ARCH §9 — the app never rewrites configs).
+    """
+    conn = _db(request)
+    rows = repo.list_proxies(conn)
+    joined = "\n".join(row.raw_uri for row in rows)
+    encoded = base64.b64encode(joined.encode("utf-8")).decode("ascii")
+    return PlainTextResponse(encoded, media_type="text/plain")
 
 
 def register_exception_handlers(app: FastAPI) -> None:

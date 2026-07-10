@@ -249,7 +249,12 @@ def upsert_working_proxies(conn: sqlite3.Connection, proxies: Sequence[ProxyUpse
 
 @dataclass(frozen=True)
 class ProxyRow:
-    """One `proxies` row (ARCH §3 columns) — backs `GET /api/proxies` (T12)."""
+    """One `proxies` row (ARCH §3 columns) — backs `GET /api/proxies` (T12).
+
+    `first_channel_title` is joined in from `channels` (T12 addition) —
+    ARCH §4's `GET /api/proxies` response shape names `first_channel_title`
+    (a display string), not the raw `first_channel` id this table stores.
+    """
 
     id: int
     identity: str
@@ -266,6 +271,7 @@ class ProxyRow:
     country_code: str | None
     pinned: bool
     first_channel: int | None
+    first_channel_title: str | None
     first_seen: int
     last_tested: int | None
     fail_count: int
@@ -280,13 +286,23 @@ def list_proxies(conn: sqlite3.Connection, *, status: ProxyStatus = "working") -
     `idx_proxies_working` (pinned desc, latency asc) so the default working
     view is already sorted usefully. Full search/sort/protocol/country
     filters are T20 scope — kept minimal here for T12/T13 to build on.
+
+    LEFT JOINs `channels` so `first_channel_title` (ARCH §4 response shape)
+    comes back in the same query — no per-row N+1 lookup from the route. A
+    proxy whose `first_channel` is `NULL` (or points at a since-deleted
+    channel — the FK is `ON DELETE SET NULL`, ARCH §3) simply gets a `NULL`
+    title.
     """
     rows = conn.execute(
         """
-        SELECT id, identity, raw_uri, protocol, address, port, remark, transport,
-               security, status, latency_ms, speed_kbps, country_code, pinned,
-               first_channel, first_seen, last_tested, fail_count
-        FROM proxies WHERE status = ? ORDER BY pinned DESC, latency_ms ASC
+        SELECT p.id, p.identity, p.raw_uri, p.protocol, p.address, p.port, p.remark,
+               p.transport, p.security, p.status, p.latency_ms, p.speed_kbps,
+               p.country_code, p.pinned, p.first_channel, c.title AS first_channel_title,
+               p.first_seen, p.last_tested, p.fail_count
+        FROM proxies p
+        LEFT JOIN channels c ON c.id = p.first_channel
+        WHERE p.status = ?
+        ORDER BY p.pinned DESC, p.latency_ms ASC
         """,
         (status,),
     ).fetchall()
@@ -307,6 +323,7 @@ def list_proxies(conn: sqlite3.Connection, *, status: ProxyStatus = "working") -
             country_code=row["country_code"],
             pinned=bool(row["pinned"]),
             first_channel=row["first_channel"],
+            first_channel_title=row["first_channel_title"],
             first_seen=row["first_seen"],
             last_tested=row["last_tested"],
             fail_count=row["fail_count"],

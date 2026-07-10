@@ -10,7 +10,12 @@ T4 adds the `/api/auth/*` router plus its typed-exception-to-HTTP handlers
 (`api/routes.py` — Starlette only reads exception handlers off this
 top-level app, not per-router, hence `register_exception_handlers` is
 called here rather than inside `routes.py` alone). T6 adds the
-`/api/channels/*` router the same way.
+`/api/channels/*` router the same way. T12 adds the owned `Scheduler`
+(constructed here, held on `app.state.scheduler`, same pattern as
+`app.state.telegram`) plus the `scan_router`/`sub_router` (scan trigger +
+status, proxies list, `/sub`, `/api/export`) and an `app.state.
+background_tasks` set that `api/routes.py` uses to hold strong references
+to fire-and-forget scan tasks kicked by `POST /api/scan`.
 """
 
 from __future__ import annotations
@@ -20,15 +25,17 @@ import logging
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from pathlib import Path
+from typing import Any
 
 from fastapi import FastAPI, HTTPException
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 
 from app import db
-from app.api.routes import channels_router, register_exception_handlers
+from app.api.routes import channels_router, register_exception_handlers, scan_router, sub_router
 from app.api.routes import router as auth_router
 from app.config import get_settings
+from app.scheduler.loop import Scheduler
 from app.telegram.client import TelegramService
 
 logger = logging.getLogger(__name__)
@@ -51,6 +58,15 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     logger.info("database ready at %s", settings.db_path)
     telegram_service = TelegramService(settings)
     app.state.telegram = telegram_service
+    # Constructing `Scheduler` never touches the network/DB either (same
+    # lazy-construction principle as `TelegramService` above) — it just
+    # holds the references it needs until `run_scan()` is actually called.
+    app.state.scheduler = Scheduler(telegram_service, conn, xray_bin=settings.xray_bin)
+    # Strong-reference holder for `POST /api/scan`'s fire-and-forget
+    # background task (`api/routes.py::_fire_and_forget`) — otherwise
+    # asyncio may garbage-collect an in-flight task with no other referent.
+    background_tasks: set[asyncio.Task[Any]] = set()
+    app.state.background_tasks = background_tasks
     try:
         yield
     finally:
@@ -61,6 +77,8 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
 app = FastAPI(title="Proxy Pool Dashboard", lifespan=lifespan)
 app.include_router(auth_router)
 app.include_router(channels_router)
+app.include_router(scan_router)
+app.include_router(sub_router)
 register_exception_handlers(app)
 
 

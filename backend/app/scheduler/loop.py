@@ -24,6 +24,7 @@ import sqlite3
 import time
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Literal
 
 from app.parser.extract import extract_configs
 from app.parser.models import ParsedConfig
@@ -71,6 +72,21 @@ class Scheduler:
         self._xray_bin = xray_bin
         self._lock = asyncio.Lock()
         self._queued = False
+        # T12 status-poll progress (ARCH §4 `GET /api/scan/status`): coarse,
+        # phase-level counters, NOT per-config streaming progress — genuine
+        # incremental progress would need a callback hook threaded through
+        # `testing/engine.py`'s bounded `asyncio.gather` batch, which is
+        # deferred to the WS live-push work (T15/T16) rather than added
+        # here. `total` becomes known once parsing finishes; `tested` jumps
+        # from 0 to `total` when the whole `test_configs` batch resolves
+        # (it's one bounded-concurrency gather, not incremental). That is
+        # still enough for the REST status poll to visibly ADVANCE across a
+        # scan's phases: idle -> scanning -> testing(total known, tested=0)
+        # -> testing(tested==total) -> idle.
+        self._state: Literal["idle", "scanning", "testing"] = "idle"
+        self._channel: int | None = None
+        self._tested = 0
+        self._total = 0
 
     @property
     def is_scanning(self) -> bool:
@@ -84,6 +100,34 @@ class Scheduler:
         poll surfaces this so the UI can show "queued").
         """
         return self._queued
+
+    @property
+    def state(self) -> Literal["idle", "scanning", "testing"]:
+        """Current scan phase (T12 status poll `state` field). `idle`
+        between scans; `scanning` while reading channel history;
+        `testing` while the test engine batch is running.
+        `revalidating`/`backfilling` (ARCH §4's other two states) aren't
+        reachable yet — those are T17/T26 scope.
+        """
+        return self._state
+
+    @property
+    def channel(self) -> int | None:
+        """The channel currently being read during the `scanning` phase,
+        else `None` (T12 status poll `channel` field, ARCH §4 optional)."""
+        return self._channel
+
+    @property
+    def tested(self) -> int:
+        """Configs tested so far this scan (T12 status poll `tested`
+        field) — see the coarse-progress note in `__init__`."""
+        return self._tested
+
+    @property
+    def total(self) -> int:
+        """Total configs to test this scan, known once parsing finishes
+        (T12 status poll `total` field); `0` before that point."""
+        return self._total
 
     async def run_scan(self) -> ScanResult:
         """The manual-scan path (ARCH §2, FR-19/20).
@@ -114,10 +158,28 @@ class Scheduler:
             return await self._run_scan_locked()
 
     async def _run_scan_locked(self) -> ScanResult:
-        """The actual scan body. Only ever runs with `self._lock` held —
-        `async with` in `run_scan` guarantees the lock is released in a
-        `finally` even if this raises (ARCH §7 "the single-scan lock is
-        always released in `finally`").
+        """Only ever runs with `self._lock` held — `async with` in
+        `run_scan` guarantees the lock is released in a `finally` even if
+        this raises (ARCH §7 "the single-scan lock is always released in
+        `finally`"). This wrapper carries the analogous guarantee for the
+        T12 status-poll phase: `state`/`channel`/`tested`/`total` always
+        reset to idle/0 once the scan ends, success or failure.
+        """
+        self._state = "scanning"
+        self._channel = None
+        self._tested = 0
+        self._total = 0
+        try:
+            return await self._run_scan_body()
+        finally:
+            self._state = "idle"
+            self._channel = None
+
+    async def _run_scan_body(self) -> ScanResult:
+        """The actual scan body (ARCH §2, FR-19/20) — T11 logic, with T12
+        status-poll progress bookkeeping (`self._channel` while reading
+        each channel's history; `self._state`/`self._total`/`self._tested`
+        around the test phase) layered in.
         """
         all_channels = await asyncio.to_thread(repo.list_channels, self._conn)
         channels = [c for c in all_channels if c.enabled]
@@ -141,6 +203,7 @@ class Scheduler:
         now = int(time.time())
         per_channel_configs: dict[int, list[ParsedConfig]] = {}
         for channel in channels:
+            self._channel = channel.id
             try:
                 messages = await self._telegram.iter_history(channel.id, channel.last_scanned)
             except Exception:
@@ -160,6 +223,7 @@ class Scheduler:
                 len(messages),
                 len(parsed),
             )
+        self._channel = None
 
         # Dedup within this scan batch BEFORE testing: the same identity
         # showing up in two channels must be tested (and later persisted)
@@ -177,6 +241,9 @@ class Scheduler:
         configs_parsed_total = sum(len(v) for v in per_channel_configs.values())
         unique_configs = list(unique_by_identity.values())
 
+        self._state = "testing"
+        self._total = len(unique_configs)
+        self._tested = 0
         results: list[TestResult] = []
         if unique_configs:
             results = await test_configs(
@@ -187,6 +254,7 @@ class Scheduler:
                 probe_timeout_s=probe_timeout_s,
                 probe_url=probe_url,
             )
+        self._tested = len(results)
 
         # Only `working` results are persisted (T11 "not doing: no
         # revalidation" — `dead` configs are simply not stored at this

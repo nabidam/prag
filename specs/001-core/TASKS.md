@@ -264,6 +264,7 @@ T8 (pure parser) and the T9→T10 engine pair are independent and may be built i
 - **Not doing:** no periodic timer (T17), no WS (T15), no revalidation, no geo/filters.
 
 ### T12 — Scan/proxy/sub/export routes  *(chunk A7, part 2)*
+- **Status:** DONE
 - **Objective:** The REST surface for scanning and reading the pool: scan trigger + poll status,
   the proxies list (default working), and the subscription/export outputs.
 - **Inputs:** ARCH §4 (scans, proxies, subscription tables), FR-20/21/22/25.
