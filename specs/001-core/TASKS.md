@@ -167,6 +167,7 @@ T8 (pure parser) and the T9→T10 engine pair are independent and may be built i
 - **Not doing:** no scan trigger (T11); no search/sort (T22).
 
 ### T7 — Channels page S2  *(chunk A4, part 2)*
+- **Status:** DONE (S2 driven headless in a real browser against the real backend + faked dialog seam; real dialog seeding verified at GATE 1)
 - **Objective:** The Channels screen: header actions, channel table with instant-saving toggles,
   and seeding/empty states.
 - **Inputs:** UX S2 + F1 steps 4–5, ARCH §5.

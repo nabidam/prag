@@ -156,3 +156,103 @@ export function useLogout(): UseMutationResult<void, ApiError, void> {
     },
   });
 }
+
+// ---------------------------------------------------------------------------
+// Channels (ARCH §4 "Channels" table; S2 Channels page, TASKS.md T7). Shapes
+// defined here rather than lib/types.ts — same convention T5 set for Auth
+// above (T7 only touches this file, Channels.tsx and ChannelTable.tsx).
+
+/** One `GET /api/channels` row — mirrors `ChannelResponse` (backend
+ * api/models.py) field-for-field. */
+export interface Channel {
+  id: number;
+  username: string | null;
+  title: string;
+  type: "channel" | "group";
+  member_count: number | null;
+  enabled: boolean;
+  last_scanned: number | null;
+  configs_found: number;
+}
+
+/** `PATCH /api/channels/{id}` response. */
+export interface ChannelPatchResult {
+  id: number;
+  enabled: boolean;
+}
+
+/** `POST /api/channels/refresh` response. `channels` is the full post-refresh
+ * list (ARCH §4 / api/models.py `ChannelRefreshResponse` docstring), so the
+ * mutation below paints straight from it instead of an extra round-trip. */
+export interface ChannelRefreshResult {
+  added: number;
+  channels: Channel[];
+}
+
+const CHANNELS_KEY = ["channels"] as const;
+
+/** GET /api/channels — S2's table source. An empty table on the account's
+ * first-ever call is seeded server-side within this same request
+ * (routes.py), so the query's pending state doubles as S2's "auto-seeding"
+ * loading affordance; a resolved empty array is the genuine ECg-4
+ * no-dialogs case (Channels.tsx tells the two apart by isPending vs.
+ * isSuccess, not by anything this hook needs to encode). */
+export function useChannels(): UseQueryResult<Channel[], ApiError> {
+  return useQuery({
+    queryKey: CHANNELS_KEY,
+    queryFn: () => apiFetch<Channel[]>("/api/channels"),
+  });
+}
+
+/** PATCH /api/channels/{id} {enabled} — the S2 checkbox toggle (UX.md: "saves
+ * immediately, no save button"). Optimistic: flips the row in the cache the
+ * instant the click happens so the toggle feels instant, rolls back on
+ * error, and reconciles with the server once the request settles. */
+export function useToggleChannel(): UseMutationResult<
+  ChannelPatchResult,
+  ApiError,
+  { id: number; enabled: boolean },
+  { previous?: Channel[] }
+> {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: ({ id, enabled }) =>
+      apiFetch<ChannelPatchResult>(`/api/channels/${id}`, {
+        method: "PATCH",
+        body: JSON.stringify({ enabled }),
+      }),
+    onMutate: async ({ id, enabled }) => {
+      await queryClient.cancelQueries({ queryKey: CHANNELS_KEY });
+      const previous = queryClient.getQueryData<Channel[]>(CHANNELS_KEY);
+      queryClient.setQueryData<Channel[]>(CHANNELS_KEY, (rows) =>
+        rows?.map((row) => (row.id === id ? { ...row, enabled } : row)),
+      );
+      return { previous };
+    },
+    onError: (_err, _vars, context) => {
+      if (context?.previous) {
+        queryClient.setQueryData(CHANNELS_KEY, context.previous);
+      }
+    },
+    onSettled: () => {
+      void queryClient.invalidateQueries({ queryKey: CHANNELS_KEY });
+    },
+  });
+}
+
+/** POST /api/channels/refresh — "Refresh dialogs" header action (F3 step 1):
+ * re-seeds from the Telegram account, adding new dialogs while leaving
+ * existing rows' `enabled` untouched (ARCH §4). */
+export function useRefreshChannels(): UseMutationResult<ChannelRefreshResult, ApiError, void> {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: () => apiFetch<ChannelRefreshResult>("/api/channels/refresh", { method: "POST" }),
+    onSuccess: (data) => {
+      // Paint the response's full list immediately (see ChannelRefreshResult
+      // doc above) instead of waiting on a follow-up GET, then invalidate so
+      // the query is marked fresh for any other subscriber/refetch.
+      queryClient.setQueryData(CHANNELS_KEY, data.channels);
+      void queryClient.invalidateQueries({ queryKey: CHANNELS_KEY });
+    },
+  });
+}
