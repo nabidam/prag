@@ -205,6 +205,7 @@ T8 (pure parser) and the T9→T10 engine pair are independent and may be built i
   §9 (raw_uri) · FR-8/9/10/11 · CONVENTIONS.md. Backend-only, no network/DB/subprocess.
 
 ### T9 — xray runner  *(chunk A6, part 1; parallelizable with T8)*
+- **Status:** DONE
 - **Objective:** Render an xray-core JSON config for a `ParsedConfig`, allocate a free local port,
   spawn the subprocess, and hard-kill + free the port. No business logic.
 - **Inputs:** ARCH §2 (`testing/xray.py` row), §7 (subprocess isolation), §8 (`XRAY_BIN`).
