@@ -80,7 +80,17 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     # Constructing `Scheduler` never touches the network/DB either (same
     # lazy-construction principle as `TelegramService` above) — it just
     # holds the references it needs until `run_scan()` is actually called.
-    scheduler = Scheduler(telegram_service, conn, xray_bin=settings.xray_bin, events=events)
+    # T19: `settings.geolite_db` is always a `Path` (env-tier default, ARCH
+    # §8) even before the real mmdb is bundled (T28) — `geo/lookup.py`
+    # degrades a missing file to a geo-miss on its own, so this wiring is
+    # correct today and needs no change once the real db lands.
+    scheduler = Scheduler(
+        telegram_service,
+        conn,
+        xray_bin=settings.xray_bin,
+        events=events,
+        geolite_db=settings.geolite_db,
+    )
     app.state.scheduler = scheduler
     # Strong-reference holder for `POST /api/scan`'s fire-and-forget
     # background task (`api/routes.py::_fire_and_forget`) — otherwise

@@ -8,13 +8,15 @@
 // stays usable (REST still works)"). Toolbar/sort/filter/virtualize/
 // row-actions are T21 scope (UX.md's "full" table); this task's table is
 // deliberately minimal — the AC's exact column list (status dot, protocol,
-// address:port, remark, latency ms), not UX.md's full column set
-// (flag/speed/source-channel/last-tested/row-actions).
+// address:port, remark, latency ms) plus T19's country flag+code column,
+// not UX.md's full column set (speed/source-channel/last-tested/
+// row-actions, still T20-22 scope).
 
 import { Link } from "react-router-dom";
 
 import SubscriptionBar from "@/components/SubscriptionBar";
 import { ApiError, useChannels, useProxies, useScanStatus, useStartScan, type Proxy } from "@/lib/api";
+import { countryFlag } from "@/lib/format";
 import { useConnectionStatus } from "@/lib/ws";
 
 const PRIMARY_BUTTON =
@@ -46,6 +48,10 @@ function ProxyRow(props: { proxy: Proxy }) {
         <span aria-hidden="true" className={`inline-block h-2 w-2 shrink-0 rounded-full ${dotClass}`} />
         <span className="sr-only">{proxy.status}</span>
       </td>
+      <td className="px-2 py-1 text-body text-foreground" title={proxy.country_code ?? "Unknown country"}>
+        <span aria-hidden="true">{countryFlag(proxy.country_code)}</span>{" "}
+        <span className="text-muted-foreground">{proxy.country_code ?? "—"}</span>
+      </td>
       <td className="px-2 py-1 text-body text-muted-foreground">{proxy.protocol}</td>
       <td className="px-2 py-1 font-mono text-data-mono tabular-nums text-foreground">
         {proxy.address}:{proxy.port}
@@ -73,6 +79,9 @@ function ProxyTable(props: { proxies: Proxy[] }) {
           <tr className="h-row border-b border-border bg-surface-raised text-left text-label text-muted-foreground">
             <th scope="col" className="w-touch px-2 py-1 font-medium">
               <span className="sr-only">Status</span>
+            </th>
+            <th scope="col" className="px-2 py-1 font-medium">
+              Country
             </th>
             <th scope="col" className="px-2 py-1 font-medium">
               Protocol

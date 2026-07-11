@@ -439,3 +439,118 @@ def test_list_proxies_defaults_to_working_status(db_path: Path) -> None:
         assert rows[0].status == "working"
     finally:
         conn.close()
+
+
+# --- T19: geo lookup wired into the persist path -------------------------
+#
+# `app.scheduler.loop.country_for_ip` (the `geo/lookup.py` seam) is faked
+# here, same seam-faking approach `_all_working_fake_test_configs` already
+# uses for the engine — no real mmdb needed to prove the scheduler calls
+# it with the stage-a `resolved_ip` and persists whatever it returns.
+
+
+def _fake_country_for_ip(monkeypatch: pytest.MonkeyPatch, mapping: dict[str, str]) -> None:
+    def fake(ip: str | None, db_path: Path) -> str | None:
+        if ip is None:
+            return None
+        return mapping.get(ip)
+
+    monkeypatch.setattr(scheduler_loop, "country_for_ip", fake)
+
+
+async def test_run_scan_stores_country_code_from_geo_lookup(
+    db_conn: sqlite3.Connection,
+    db_path: Path,
+    vmess_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """AC bullet 1: a working row's flag/country is derived from the
+    stage-a resolved server ip, via `geo/lookup.py`, with no separate DNS
+    lookup — `_all_working_fake_test_configs` already fakes every working
+    `TestResult`'s `resolved_ip` as `"203.0.113.1"`; this test fakes the
+    geo seam to map that exact ip to `"DE"` and asserts it lands on the
+    persisted row.
+    """
+    _seed_channel(db_conn, 1001, "Channel A")
+    telegram = FakeTelegramService()
+    telegram.history = {1001: [vmess_uri]}
+    _all_working_fake_test_configs(monkeypatch)
+    _fake_country_for_ip(monkeypatch, {"203.0.113.1": "DE"})
+
+    # A non-`None` `geolite_db` so `_country_codes_for` actually calls the
+    # (faked) lookup instead of short-circuiting to an all-miss batch.
+    scheduler = Scheduler(
+        telegram,
+        db_conn,
+        xray_bin=Path("/fake/xray"),
+        geolite_db=Path("/fake/GeoLite2-Country.mmdb"),
+    )  # type: ignore[arg-type]
+    result = await scheduler.run_scan()
+
+    assert result.working == 1
+    rows = repo.list_proxies(db_conn, status="working")
+    assert len(rows) == 1
+    assert rows[0].country_code == "DE"
+
+
+async def test_run_scan_geo_miss_still_lists_row_with_null_country_code(
+    db_conn: sqlite3.Connection,
+    db_path: Path,
+    vmess_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """AC bullet 2: a geo-miss (here: no `geolite_db` configured at all,
+    the actual T19 runtime state before T28 bundles the real mmdb) never
+    drops the row and never raises — the proxy is still inserted/listed,
+    just with `country_code = NULL` (rendered as the neutral placeholder
+    flag by the frontend, not this backend's concern).
+    """
+    _seed_channel(db_conn, 1001, "Channel A")
+    telegram = FakeTelegramService()
+    telegram.history = {1001: [vmess_uri]}
+    _all_working_fake_test_configs(monkeypatch)
+
+    # Default `geolite_db=None` — no db configured, matching every
+    # pre-T19 `Scheduler(...)` call site/this task's real deferred state.
+    scheduler = Scheduler(telegram, db_conn, xray_bin=Path("/fake/xray"))  # type: ignore[arg-type]
+    result = await scheduler.run_scan()
+
+    assert result.working == 1
+    assert result.proxies_inserted == 1
+    rows = repo.list_proxies(db_conn, status="working")
+    assert len(rows) == 1
+    assert rows[0].country_code is None
+
+
+async def test_revalidate_working_set_refreshes_country_code(
+    db_conn: sqlite3.Connection,
+    db_path: Path,
+    vmess_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A proxy first stored with a geo-miss (`country_code = NULL`, e.g.
+    scanned before the real mmdb was bundled) picks up its real flag on
+    the next revalidation once a db/lookup IS available — `repo.py`
+    `upsert_working_proxies` refreshes `country_code` on conflict rather
+    than preserving the original NULL, exactly like `latency_ms`.
+    """
+    _seed_channel(db_conn, 1001, "Channel A")
+    telegram = FakeTelegramService()
+    telegram.history = {1001: [vmess_uri]}
+    _all_working_fake_test_configs(monkeypatch)
+
+    scheduler = Scheduler(telegram, db_conn, xray_bin=Path("/fake/xray"))  # type: ignore[arg-type]
+    await scheduler.run_scan()
+    rows = repo.list_proxies(db_conn, status="working")
+    assert rows[0].country_code is None
+
+    # Now simulate the mmdb becoming available: swap in a configured
+    # geolite_db + a faked lookup, then revalidate.
+    scheduler._geolite_db = Path("/fake/GeoLite2-Country.mmdb")
+    _fake_country_for_ip(monkeypatch, {"203.0.113.1": "NL"})
+
+    await scheduler.revalidate_working_set()
+
+    refreshed = repo.list_proxies(db_conn, status="working")
+    assert len(refreshed) == 1
+    assert refreshed[0].country_code == "NL"

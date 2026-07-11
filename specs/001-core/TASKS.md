@@ -455,6 +455,9 @@ T8 (pure parser) and the T9→T10 engine pair are independent and may be built i
 ## Milestone C — v1 depth
 
 ### T19 — Geo lookup + flag column  *(chunk C1)*
+- **Status:** DONE (miss-path + faked-reader positive path headless-verified — 11 new backend tests
+  covering `geo/lookup.py` and the scheduler's persist path; `npm run build` green. Real-mmdb flag
+  rendering deferred to DEMO GATE 3 (T28 bundles the actual GeoLite2-Country.mmdb)).
 - **Objective:** Resolve each working proxy's country from the stage-a IP via bundled GeoLite2, and
   render a flag+code column with a neutral placeholder on miss.
 - **Inputs:** ARCH §2 (geo row), §7 (geo miss), EC-10, ECg-8, NFR-9, AC-V2.

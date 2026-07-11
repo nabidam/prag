@@ -194,6 +194,12 @@ class ProxyUpsert:
     first_channel: int | None
     first_seen: int
     last_tested: int
+    # T19: ISO-2 country code from `geo/lookup.py`, or `None` on a geo-miss
+    # (ARCH §3/§7 EC-10). Defaulted so every pre-T19 `ProxyUpsert(...)` call
+    # site (this module's own tests, `scheduler/loop.py`'s pre-T19 shape)
+    # keeps compiling unchanged — same pattern as T15's `events: EventHub
+    # | None = None` on `Scheduler.__init__`.
+    country_code: str | None = None
 
 
 def upsert_working_proxies(conn: sqlite3.Connection, proxies: Sequence[ProxyUpsert]) -> int:
@@ -204,8 +210,14 @@ def upsert_working_proxies(conn: sqlite3.Connection, proxies: Sequence[ProxyUpse
     repeat identity — already present from an earlier scan, or seen again
     in the SAME scan via a second channel — does NOT duplicate the row and
     does NOT touch `raw_uri`/`first_channel`/`first_seen`/`pinned`/`status`
-    (source + pin/blacklist state stay put); only `latency_ms`/`last_tested`
-    are refreshed as lightweight freshness bookkeeping. Callers are
+    (source + pin/blacklist state stay put); only `latency_ms`/`last_tested`/
+    `country_code` are refreshed as lightweight freshness bookkeeping.
+    `country_code` is refreshed (not preserved like `raw_uri`) on purpose:
+    it's a derived property of the stage-a resolved ip, not user/source
+    state, and re-affirming it on every re-test means a proxy that scanned
+    as a geo-miss before the mmdb was bundled (T19 ships without the real
+    GeoLite2 db, see TASKS.md T19/T28) picks up its real flag automatically
+    the next time it's tested, with no backfill step needed. Callers are
     responsible for passing at most one `ProxyUpsert` per identity per call
     (the scheduler dedups its batch before calling this) — this function
     itself only guards against conflicts with rows already in the table.
@@ -219,10 +231,12 @@ def upsert_working_proxies(conn: sqlite3.Connection, proxies: Sequence[ProxyUpse
         """
         INSERT INTO proxies (
             identity, raw_uri, protocol, address, port, remark, transport,
-            security, status, latency_ms, first_channel, first_seen, last_tested
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'working', ?, ?, ?, ?)
+            security, status, latency_ms, country_code, first_channel,
+            first_seen, last_tested
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'working', ?, ?, ?, ?, ?)
         ON CONFLICT(identity) DO UPDATE SET
             latency_ms = excluded.latency_ms,
+            country_code = excluded.country_code,
             last_tested = excluded.last_tested
         """,
         [
@@ -236,6 +250,7 @@ def upsert_working_proxies(conn: sqlite3.Connection, proxies: Sequence[ProxyUpse
                 p.transport,
                 p.security,
                 p.latency_ms,
+                p.country_code,
                 p.first_channel,
                 p.first_seen,
                 p.last_tested,

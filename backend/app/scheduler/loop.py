@@ -43,6 +43,22 @@ frozen contract rather than an ambiguity to resolve simplest-interpretation
 style. Live-forward is a lightweight, best-effort path that never takes
 the single-scan lock (a live message must not queue behind a scheduled
 scan cycle).
+
+T19 adds the geo lookup (ARCH §2/§7, EC-10, NFR-9): every place this
+module builds a `working` `repo.ProxyUpsert` (catch-up in
+`_run_scan_body`, revalidation in `revalidate_working_set`, live-forward
+in `_handle_new_message_unsafe`) now also resolves `country_code` from
+that `TestResult`'s stage-a `resolved_ip` via `geo/lookup.py`'s pure
+`country_for_ip` — no second DNS lookup, and this module is still the only
+one orchestrating parse -> test -> persist; `geo/lookup.py` itself touches
+nothing but the local mmdb (CONVENTIONS "geo stays pure/leaf"). The
+blocking mmdb read is wrapped in `asyncio.to_thread` here (the caller's
+job per CONVENTIONS) via the `_country_codes_for` helper below.
+`geolite_db` defaults to `None` so every pre-T19 `Scheduler(...)` call
+site (this module's existing tests) keeps compiling unchanged — same
+pattern as T15's `events: EventHub | None = None` — and a `None` db means
+every lookup this batch does is a no-op miss, without even trying to open
+a reader.
 """
 
 from __future__ import annotations
@@ -51,12 +67,13 @@ import asyncio
 import logging
 import sqlite3
 import time
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
 
 from app.api.events import EventHub
+from app.geo.lookup import country_for_ip
 from app.parser.extract import extract_configs
 from app.parser.models import ParsedConfig
 from app.pool import repo
@@ -154,6 +171,7 @@ class Scheduler:
         *,
         xray_bin: Path,
         events: EventHub | None = None,
+        geolite_db: Path | None = None,
     ) -> None:
         self._telegram = telegram
         self._conn = conn
@@ -162,6 +180,11 @@ class Scheduler:
         # compiling unchanged (see module docstring). `None` -> every
         # `_publish` call below is a no-op.
         self._events = events
+        # T19: optional for the same reason (see module docstring). `None`
+        # -> `_country_codes_for` returns an all-miss batch without trying
+        # to open a reader (matches "missing DB" degrading to a geo-miss,
+        # ARCH §7 EC-10, rather than raising).
+        self._geolite_db = geolite_db
         self._lock = asyncio.Lock()
         self._queued = False
         # T12 status-poll progress (ARCH §4 `GET /api/scan/status`): coarse,
@@ -271,6 +294,26 @@ class Scheduler:
                 "total": self._total,
                 "next_scan_at": self._next_scan_at,
             },
+        )
+
+    async def _country_codes_for(self, results: Sequence[TestResult]) -> list[str | None]:
+        """Resolve one country code per `TestResult` (T19, ARCH §2/§7) from
+        each result's stage-a `resolved_ip` — never a second DNS lookup
+        (NFR-9), never raises (a geo-miss is `None`, `geo/lookup.py`'s own
+        contract). Order matches `results` (`asyncio.gather` preserves
+        argument order), so callers can `zip` this back onto `results`.
+
+        When `self._geolite_db` is `None` (no db configured — every
+        pre-T19 call site/test), this is a no-op miss for the whole batch
+        without even trying to open a reader.
+        """
+        if self._geolite_db is None:
+            return [None] * len(results)
+        geolite_db = self._geolite_db
+        return list(
+            await asyncio.gather(
+                *(asyncio.to_thread(country_for_ip, r.resolved_ip, geolite_db) for r in results)
+            )
         )
 
     async def run_scan(self) -> ScanResult:
@@ -421,6 +464,10 @@ class Scheduler:
         # revalidation" — `dead` configs are simply not stored at this
         # stage; a later chunk owns revalidating/dropping already-stored
         # proxies).
+        working_results = [result for result in results if result.status == "working"]
+        # T19: one country-code lookup per working result, keyed off each
+        # result's own stage-a `resolved_ip` (NFR-9 — no second DNS call).
+        country_codes = await self._country_codes_for(working_results)
         working_upserts = [
             repo.ProxyUpsert(
                 identity=result.identity,
@@ -432,12 +479,12 @@ class Scheduler:
                 transport=unique_by_identity[result.identity].transport,
                 security=unique_by_identity[result.identity].security,
                 latency_ms=result.latency_ms,
+                country_code=country_code,
                 first_channel=first_channel_by_identity[result.identity],
                 first_seen=now,
                 last_tested=now,
             )
-            for result in results
-            if result.status == "working"
+            for result, country_code in zip(working_results, country_codes, strict=True)
         ]
         working_count = len(working_upserts)
         dead_count = sum(1 for result in results if result.status == "dead")
@@ -635,6 +682,20 @@ class Scheduler:
         self._publish_status()
 
         now = int(time.time())
+        # T19: one country-code lookup per still-passing result, computed
+        # up front for the whole revalidation batch (same reasoning as
+        # `_run_scan_body`) — re-affirmed here too so a proxy that first
+        # scanned as a geo-miss (no mmdb bundled yet) picks up its real
+        # flag on the next revalidation once one is (see `repo.py`
+        # `upsert_working_proxies` docstring).
+        still_passing = [result for result in results if result.status != "dead"]
+        country_by_identity = dict(
+            zip(
+                (result.identity for result in still_passing),
+                await self._country_codes_for(still_passing),
+                strict=True,
+            )
+        )
         still_working: list[repo.ProxyUpsert] = []
         dropped = 0
         for result in results:
@@ -659,6 +720,7 @@ class Scheduler:
                     transport=cfg.transport,
                     security=cfg.security,
                     latency_ms=result.latency_ms,
+                    country_code=country_by_identity[result.identity],
                     first_channel=row.first_channel,
                     first_seen=row.first_seen,
                     last_tested=now,
@@ -745,6 +807,9 @@ class Scheduler:
 
         configs_by_identity = {cfg.identity: cfg for cfg in configs}
         now = int(time.time())
+        working_results = [result for result in results if result.status == "working"]
+        # T19: same per-batch country-code resolution as the catch-up path.
+        country_codes = await self._country_codes_for(working_results)
         working_upserts = [
             repo.ProxyUpsert(
                 identity=result.identity,
@@ -756,12 +821,12 @@ class Scheduler:
                 transport=configs_by_identity[result.identity].transport,
                 security=configs_by_identity[result.identity].security,
                 latency_ms=result.latency_ms,
+                country_code=country_code,
                 first_channel=chat_id,
                 first_seen=now,
                 last_tested=now,
             )
-            for result in results
-            if result.status == "working"
+            for result, country_code in zip(working_results, country_codes, strict=True)
         ]
         if not working_upserts:
             return

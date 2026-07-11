@@ -14,12 +14,14 @@ dependencies = [
     "python-socks[asyncio]>=2.4",
     "python-dotenv>=1.0",
     "httpx[socks]>=0.27",
+    "geoip2>=5.0",
 ]
-# NOTE: geoip2 is added when geo/ gains real logic (later task) — not
-# needed yet and left out to keep this chunk's install surface minimal.
 # httpx[socks] (T10): the stage-b HTTP probe goes through the local xray
 # socks5 proxy — the `socks` extra pulls in `socksio`, httpx's socks5
 # transport backend. Runtime (not dev-only): `testing/engine.py` uses it.
+# geoip2 (T19): `geo/lookup.py`'s mmdb reader (ARCH §2). Ships its own
+# `py.typed` marker (and pulls in `maxminddb`, also typed), so it needs no
+# mypy override unlike telethon below.
 
 [project.optional-dependencies]
 dev = [
