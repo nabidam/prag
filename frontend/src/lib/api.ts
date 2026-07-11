@@ -303,18 +303,79 @@ export interface ScanStartResult {
 const PROXIES_KEY = ["proxies"] as const;
 const SCAN_STATUS_KEY = ["scan", "status"] as const;
 
-/** GET /api/proxies — S1's table source (default-and-only view at T13,
- * `status=working`; query-param filtering/sorting is T20 scope). `polling`
- * is opt-in and driven by the caller's own `useScanStatus()` read (see
- * below) — while a scan is active the caller passes `polling: true` so
- * working rows appear here as they resolve (T13's poll-refresh stand-in
- * for the `proxy_upsert` WS push T16 adds); once the scan status read goes
- * back to `idle` the caller stops polling. */
-export function useProxies(options?: { polling?: boolean }): UseQueryResult<Proxy[], ApiError> {
+/** GET /api/proxies — S1's table source. `status` is the one ARCH §4 query
+ * param T21 drives from the server side (Toolbar's Status filter, UX.md
+ * S1): switching off the default `"working"` view means rows the base
+ * fetch never contains (dead/untested/blacklisted aren't in the default
+ * payload), so it has to be a real refetch, not client-side filtering.
+ * Protocol/country/search/sort/pinned-only (T20 also supports the first
+ * four as query params) are deliberately kept client-side in Proxies.tsx
+ * instead: `PROXIES_KEY` (no params) is the exact cache key `lib/ws.ts`'s
+ * `proxy_upsert`/`proxy_remove` frames write into (that file is frozen/out
+ * of scope for this task), so the default `status="working"` call keeps
+ * that literal key — and stays live-updating — while only a non-default
+ * status opens a second, separate (non-live) cached query. `polling` stays
+ * T13's poll-refresh stand-in for scans in progress, unchanged.
+ */
+export function useProxies(options?: {
+  polling?: boolean;
+  status?: Proxy["status"];
+}): UseQueryResult<Proxy[], ApiError> {
+  const status = options?.status;
+  const isDefault = !status || status === "working";
+  const queryKey = isDefault ? PROXIES_KEY : ([...PROXIES_KEY, { status }] as const);
+  const path = isDefault ? "/api/proxies" : `/api/proxies?status=${encodeURIComponent(status)}`;
   return useQuery({
-    queryKey: PROXIES_KEY,
-    queryFn: () => apiFetch<Proxy[]>("/api/proxies"),
+    queryKey,
+    queryFn: () => apiFetch<Proxy[]>(path),
     refetchInterval: options?.polling ? 1000 : false,
+  });
+}
+
+/** `PATCH /api/proxies/{id} {pinned}` response (ARCH §4 T20 slice: `status`
+ * is always echoed back unchanged — blacklist mutation is T23). */
+export interface ProxyPatchResult {
+  id: number;
+  pinned: boolean;
+  status: Proxy["status"];
+}
+
+/** PATCH /api/proxies/{id} {pinned} — RowActions' Pin toggle (UX.md S1 row
+ * actions / F4 step 2: "floats to the top and survives a re-sort").
+ * Optimistic against the default (live, `status="working"`) cache entry —
+ * the only one RowActions ever renders rows from at T21, since the
+ * non-default status queries above are a T23-scope concern (Blacklisted
+ * filter). Mirrors `useToggleChannel`'s optimistic-update/rollback shape.
+ */
+export function usePinProxy(): UseMutationResult<
+  ProxyPatchResult,
+  ApiError,
+  { id: number; pinned: boolean },
+  { previous?: Proxy[] }
+> {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: ({ id, pinned }) =>
+      apiFetch<ProxyPatchResult>(`/api/proxies/${id}`, {
+        method: "PATCH",
+        body: JSON.stringify({ pinned }),
+      }),
+    onMutate: async ({ id, pinned }) => {
+      await queryClient.cancelQueries({ queryKey: PROXIES_KEY });
+      const previous = queryClient.getQueryData<Proxy[]>(PROXIES_KEY);
+      queryClient.setQueryData<Proxy[]>(PROXIES_KEY, (rows) =>
+        rows?.map((row) => (row.id === id ? { ...row, pinned } : row)),
+      );
+      return { previous };
+    },
+    onError: (_err, _vars, context) => {
+      if (context?.previous) {
+        queryClient.setQueryData(PROXIES_KEY, context.previous);
+      }
+    },
+    onSettled: () => {
+      void queryClient.invalidateQueries({ queryKey: PROXIES_KEY });
+    },
   });
 }
 

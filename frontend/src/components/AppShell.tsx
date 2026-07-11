@@ -30,14 +30,23 @@ export default function AppShell() {
   const { connected } = useLiveUpdates();
 
   return (
-    <div className="flex min-h-screen bg-background text-foreground">
+    <div className="flex h-screen bg-background text-foreground">
       <Sidebar />
-      <div className="flex min-w-0 flex-1 flex-col">
+      <div className="flex min-h-0 min-w-0 flex-1 flex-col">
         {/* Status-strip slot (UX.md: persistent on S1-S3) + the WS-lost
             banner directly beneath it (UX.md S1 "Error — WebSocket lost"). */}
         <StatusStrip />
         {!connected && <Banner />}
-        <main className="min-w-0 flex-1 overflow-auto">
+        {/* `h-screen` (not `min-h-screen`) on the shell root above is load-
+            bearing: `min-height` is a floor, not a ceiling, so it never
+            actually bounds this `overflow-auto` region — content taller
+            than the viewport just grew the whole page instead of
+            scrolling in here (T21, discovered once the S1 table needed to
+            hold hundreds of rows — DESIGN.md §6 "the table ... always
+            fills remaining height with virtualized scroll", NFR-5). With a
+            real height ceiling this `min-w-0 flex-1 overflow-auto` region
+            (unchanged) scrolls internally as originally intended. */}
+        <main className="min-h-0 min-w-0 flex-1 overflow-auto">
           <Outlet />
         </main>
       </div>

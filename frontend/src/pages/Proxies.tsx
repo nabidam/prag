@@ -1,22 +1,34 @@
-// pages/Proxies.tsx — S1 (the working pool): the subscription bar and a
-// read-only proxy table (UX.md S1 + F1 steps 6-8, ARCH §5). The live status
-// line moved to the global `StatusStrip` (mounted once by AppShell, T16) —
-// this page no longer renders its own status line. The table now updates
-// live from WS `proxy_upsert`/`proxy_remove` cache writes (`lib/ws.ts`,
-// dispatched via AppShell's single connection) with the existing REST poll
-// kept as the drop fallback (UX.md S1 "Error — WebSocket lost": "table
-// stays usable (REST still works)"). Toolbar/sort/filter/virtualize/
-// row-actions are T21 scope (UX.md's "full" table); this task's table is
-// deliberately minimal — the AC's exact column list (status dot, protocol,
-// address:port, remark, latency ms) plus T19's country flag+code column,
-// not UX.md's full column set (speed/source-channel/last-tested/
-// row-actions, still T20-22 scope).
+// pages/Proxies.tsx — S1 (the working pool): subscription bar, toolbar and
+// the full interactive proxy table (UX.md S1 + F2/F4, ARCH §5). T21 turns
+// T13's minimal read-only table into the "full S1 table experience"
+// (TASKS.md T21 objective): search/filter/sort/pinned-only/columns via
+// Toolbar, a virtualized ProxyTable, and hover row actions (copy/QR/pin)
+// via RowActions + QRModal.
+//
+// Search/protocol/country/pinned-only/sort stay entirely client-side over
+// whatever `useProxies()` already returned — that keeps the query cache
+// key ["proxies"] (see lib/api.ts) so `lib/ws.ts`'s live `proxy_upsert`/
+// `proxy_remove` frames keep landing here exactly as they did before this
+// task (that file is frozen/out of scope). Only the Status filter forces a
+// real refetch (dead/untested/blacklisted rows aren't in the default
+// `status=working` payload at all) — see `useProxies`'s doc in lib/api.ts.
 
+import { useEffect, useMemo, useRef, useState } from "react";
 import { Link } from "react-router-dom";
 
+import ProxyTable, { type SortColumn, type SortDir, type ToggleableColumn, TOGGLEABLE_COLUMNS } from "@/components/ProxyTable";
+import QRModal from "@/components/QRModal";
 import SubscriptionBar from "@/components/SubscriptionBar";
-import { ApiError, useChannels, useProxies, useScanStatus, useStartScan, type Proxy } from "@/lib/api";
-import { countryFlag } from "@/lib/format";
+import Toolbar, { type ProtocolFilter, type StatusFilter } from "@/components/Toolbar";
+import {
+  ApiError,
+  usePinProxy,
+  useChannels,
+  useProxies,
+  useScanStatus,
+  useStartScan,
+  type Proxy,
+} from "@/lib/api";
 import { useConnectionStatus } from "@/lib/ws";
 
 const PRIMARY_BUTTON =
@@ -24,92 +36,63 @@ const PRIMARY_BUTTON =
 const SECONDARY_BUTTON =
   "inline-flex h-touch items-center justify-center gap-2 rounded-md border border-border bg-transparent px-4 text-label text-foreground transition-colors duration-fast hover:bg-surface-overlay focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus-ring focus-visible:ring-offset-2 focus-visible:ring-offset-background active:scale-[0.98] disabled:cursor-not-allowed disabled:border-border disabled:text-faint-foreground disabled:hover:bg-transparent";
 
-/** DESIGN.md §2 latency heat tiers (fast ≤150ms / mid ≤400ms / slow >400ms).
- * The full micro-heatbar underbar (DESIGN.md §1/§6) is T21's "full
- * ProxyTable" territory — this minimal table only tints the value text. */
-function latencyClass(ms: number | null): string {
-  if (ms === null) return "text-faint-foreground";
-  if (ms <= 150) return "text-lat-fast";
-  if (ms <= 400) return "text-lat-mid";
-  return "text-lat-slow";
+/** Same duration-token-read + auto-dismiss shape `SubscriptionBar.tsx`'s
+ * local `useToast` already uses (DESIGN.md §5 Toast) — this page needs its
+ * own instance (not that component's) since Copy/Pin/QR toasts fire from
+ * here, not from SubscriptionBar. */
+function readDurationMs(token: string, fallbackMs: number): number {
+  if (typeof window === "undefined") return fallbackMs;
+  const raw = getComputedStyle(document.documentElement).getPropertyValue(token).trim();
+  const parsed = Number.parseFloat(raw);
+  if (!Number.isFinite(parsed)) return fallbackMs;
+  return raw.endsWith("ms") ? parsed : parsed * 1000;
 }
 
-function ProxyRow(props: { proxy: Proxy }) {
-  const { proxy } = props;
-  // Every row from GET /api/proxies is `status:"working"` today (T12 scope:
-  // no query-param filtering yet, ARCH §4 default view) — the dot still
-  // branches on `status` (DESIGN.md "status never color-only" — working
-  // uses --accent, everything else --neutral) so it stays correct once T20
-  // adds other statuses to this same endpoint.
-  const dotClass = proxy.status === "working" ? "bg-accent" : "bg-neutral";
-  return (
-    <tr className="h-row border-b border-border transition-colors duration-fast last:border-b-0 hover:bg-surface-overlay">
-      <td className="w-touch px-2 py-1">
-        <span aria-hidden="true" className={`inline-block h-2 w-2 shrink-0 rounded-full ${dotClass}`} />
-        <span className="sr-only">{proxy.status}</span>
-      </td>
-      <td className="px-2 py-1 text-body text-foreground" title={proxy.country_code ?? "Unknown country"}>
-        <span aria-hidden="true">{countryFlag(proxy.country_code)}</span>{" "}
-        <span className="text-muted-foreground">{proxy.country_code ?? "—"}</span>
-      </td>
-      <td className="px-2 py-1 text-body text-muted-foreground">{proxy.protocol}</td>
-      <td className="px-2 py-1 font-mono text-data-mono tabular-nums text-foreground">
-        {proxy.address}:{proxy.port}
-      </td>
-      <td
-        className="max-w-0 truncate px-2 py-1 text-body text-foreground"
-        title={proxy.remark ?? undefined}
-      >
-        {proxy.remark ?? "—"}
-      </td>
-      <td
-        className={`px-2 py-1 text-right font-mono text-data-mono tabular-nums ${latencyClass(proxy.latency_ms)}`}
-      >
-        {proxy.latency_ms === null ? "—" : `${proxy.latency_ms}ms`}
-      </td>
-    </tr>
-  );
+function useToast() {
+  const [message, setMessage] = useState<string | null>(null);
+  const timeoutRef = useRef<number | undefined>(undefined);
+  useEffect(() => () => window.clearTimeout(timeoutRef.current), []);
+  function show(next: string) {
+    setMessage(next);
+    window.clearTimeout(timeoutRef.current);
+    timeoutRef.current = window.setTimeout(() => setMessage(null), readDurationMs("--dur-toast", 4000));
+  }
+  return { message, show };
 }
 
-function ProxyTable(props: { proxies: Proxy[] }) {
-  return (
-    <div className="min-w-0 flex-1 overflow-auto rounded-md border border-border bg-surface">
-      <table className="w-full min-w-[560px] border-collapse text-body">
-        <thead>
-          <tr className="h-row border-b border-border bg-surface-raised text-left text-label text-muted-foreground">
-            <th scope="col" className="w-touch px-2 py-1 font-medium">
-              <span className="sr-only">Status</span>
-            </th>
-            <th scope="col" className="px-2 py-1 font-medium">
-              Country
-            </th>
-            <th scope="col" className="px-2 py-1 font-medium">
-              Protocol
-            </th>
-            <th scope="col" className="px-2 py-1 font-medium">
-              Address:port
-            </th>
-            <th scope="col" className="px-2 py-1 font-medium">
-              Remark
-            </th>
-            <th scope="col" className="px-2 py-1 text-right font-medium">
-              Latency
-            </th>
-          </tr>
-        </thead>
-        <tbody>
-          {props.proxies.map((proxy) => (
-            <ProxyRow key={proxy.id} proxy={proxy} />
-          ))}
-        </tbody>
-      </table>
-    </div>
-  );
+function sortValue(proxy: Proxy, column: SortColumn): string | number | null {
+  switch (column) {
+    case "country_code":
+      return proxy.country_code;
+    case "protocol":
+      return proxy.protocol;
+    case "address":
+      return proxy.address;
+    case "remark":
+      return proxy.remark;
+    case "latency_ms":
+      return proxy.latency_ms;
+    case "speed_kbps":
+      return proxy.speed_kbps;
+    case "first_channel_title":
+      return proxy.first_channel_title;
+    case "last_tested":
+      return proxy.last_tested;
+  }
+}
+
+/** `null`s always sort last regardless of direction — DESIGN.md's `"—"`
+ * cell convention for untested/unknown values reads as "least useful",
+ * not "smallest", so it shouldn't jump to the top on a descending sort. */
+function compareValues(a: string | number | null, b: string | number | null): number {
+  if (a === null && b === null) return 0;
+  if (a === null) return 1;
+  if (b === null) return -1;
+  if (typeof a === "number" && typeof b === "number") return a - b;
+  return String(a).localeCompare(String(b));
 }
 
 function SkeletonRows() {
-  // DESIGN.md §5 "Loading: skeleton rows (--surface-raised shimmer) at
-  // --row-h".
   return (
     <div
       role="status"
@@ -127,38 +110,140 @@ export default function Proxies() {
   const channelsQuery = useChannels();
   const scanStatusQuery = useScanStatus();
   const startScan = useStartScan();
-  // Read-only WS connection flag (AppShell owns the one actual socket via
-  // useLiveUpdates() — this never opens a second one, CONVENTIONS.md).
+  const pinProxy = usePinProxy();
   const wsConnected = useConnectionStatus();
+  const { message, show } = useToast();
 
-  // Drives useProxies' poll (see lib/api.ts doc): while a scan is active OR
-  // the WS is down, the table refetches over REST so rows keep appearing
-  // without a manual refresh either way — once WS is back, `proxy_upsert`/
-  // `proxy_remove` frames (lib/ws.ts) keep this cache current without
-  // polling (ARCH §4 "On WS drop the frontend falls back to polling ...").
+  // Toolbar-owned filter/sort/column state (UX.md S1 toolbar; kept in the
+  // page per CONVENTIONS.md "local UI state = useState", Toolbar/ProxyTable
+  // stay presentational).
+  const [search, setSearch] = useState("");
+  const [protocol, setProtocol] = useState<ProtocolFilter>("all");
+  const [country, setCountry] = useState<string | "all">("all");
+  const [status, setStatus] = useState<StatusFilter>("working");
+  const [pinnedOnly, setPinnedOnly] = useState(false);
+  const [visibleColumns, setVisibleColumns] = useState<Set<ToggleableColumn>>(
+    () => new Set(TOGGLEABLE_COLUMNS.map((c) => c.id)),
+  );
+  const [sortColumn, setSortColumn] = useState<SortColumn>("latency_ms");
+  const [sortDir, setSortDir] = useState<SortDir>("asc");
+  const [qrProxy, setQrProxy] = useState<Proxy | null>(null);
+  const [pinningIds, setPinningIds] = useState<Set<number>>(new Set());
+
   const isScanActive = scanStatusQuery.data !== undefined && scanStatusQuery.data.state !== "idle";
-  const proxiesQuery = useProxies({ polling: isScanActive || !wsConnected });
+  const proxiesQuery = useProxies({ polling: isScanActive || !wsConnected, status });
 
   const channels = channelsQuery.data;
   const enabledCount = channels?.filter((c) => c.enabled).length;
-  // ECg-2 needs a confident "zero enabled channels" read — only decided
-  // once the channels list has actually loaded (undefined = unknown yet,
-  // so this branch simply doesn't fire until it resolves).
   const noChannelsEnabled = enabledCount !== undefined && enabledCount === 0;
 
   const proxies = proxiesQuery.data;
   const isInitialLoading = proxiesQuery.isPending;
   const isEmpty = proxies !== undefined && proxies.length === 0;
 
+  const availableCountries = useMemo(() => {
+    if (!proxies) return [];
+    const codes = new Set<string>();
+    for (const p of proxies) if (p.country_code) codes.add(p.country_code);
+    return [...codes].sort();
+  }, [proxies]);
+
+  const filtered = useMemo(() => {
+    if (!proxies) return [];
+    const query = search.trim().toLowerCase();
+    return proxies.filter((p) => {
+      if (protocol !== "all" && p.protocol !== protocol) return false;
+      if (country !== "all" && p.country_code !== country) return false;
+      if (pinnedOnly && !p.pinned) return false;
+      if (query) {
+        const haystack = `${p.remark ?? ""} ${p.address} ${p.first_channel_title ?? ""}`.toLowerCase();
+        if (!haystack.includes(query)) return false;
+      }
+      return true;
+    });
+  }, [proxies, protocol, country, pinnedOnly, search]);
+
+  const sorted = useMemo(() => {
+    const rows = [...filtered];
+    rows.sort((a, b) => {
+      if (a.pinned !== b.pinned) return a.pinned ? -1 : 1;
+      const cmp = compareValues(sortValue(a, sortColumn), sortValue(b, sortColumn));
+      return sortDir === "asc" ? cmp : -cmp;
+    });
+    return rows;
+  }, [filtered, sortColumn, sortDir]);
+
+  const noFilterMatches = proxies !== undefined && proxies.length > 0 && sorted.length === 0;
+
   function handleScanNow() {
     startScan.mutate();
   }
 
+  function handleSort(column: SortColumn) {
+    if (column === sortColumn) {
+      setSortDir((dir) => (dir === "asc" ? "desc" : "asc"));
+    } else {
+      setSortColumn(column);
+      setSortDir("asc");
+    }
+  }
+
+  function handleToggleColumn(column: ToggleableColumn) {
+    setVisibleColumns((prev) => {
+      const next = new Set(prev);
+      if (next.has(column)) next.delete(column);
+      else next.add(column);
+      return next;
+    });
+  }
+
+  async function handleCopy(proxy: Proxy) {
+    try {
+      await navigator.clipboard.writeText(proxy.raw_uri);
+      show("URI copied");
+    } catch {
+      show("Could not copy — copy the URI manually");
+    }
+  }
+
+  function handlePin(proxy: Proxy) {
+    const nextPinned = !proxy.pinned;
+    setPinningIds((prev) => new Set(prev).add(proxy.id));
+    pinProxy.mutate(
+      { id: proxy.id, pinned: nextPinned },
+      {
+        onSettled: () => {
+          setPinningIds((prev) => {
+            const next = new Set(prev);
+            next.delete(proxy.id);
+            return next;
+          });
+        },
+      },
+    );
+  }
+
   return (
-    <div className="flex h-full flex-col gap-4 p-5">
+    <div className="flex h-full min-h-0 flex-col gap-4 p-5">
       <h1 className="sr-only">Proxies</h1>
 
       <SubscriptionBar />
+
+      <Toolbar
+        search={search}
+        onSearchChange={setSearch}
+        protocol={protocol}
+        onProtocolChange={setProtocol}
+        country={country}
+        onCountryChange={setCountry}
+        availableCountries={availableCountries}
+        status={status}
+        onStatusChange={setStatus}
+        pinnedOnly={pinnedOnly}
+        onPinnedOnlyChange={setPinnedOnly}
+        visibleColumns={visibleColumns}
+        onToggleColumn={handleToggleColumn}
+      />
 
       {isInitialLoading && <SkeletonRows />}
 
@@ -202,9 +287,39 @@ export default function Proxies() {
         </div>
       )}
 
-      {!isInitialLoading && proxies !== undefined && proxies.length > 0 && (
-        <ProxyTable proxies={proxies} />
+      {!isInitialLoading && noFilterMatches && (
+        <div role="status" className="flex flex-1 flex-col items-center justify-center gap-3 text-center">
+          <p className="text-body text-muted-foreground">No proxies match your filters</p>
+        </div>
       )}
+
+      {!isInitialLoading && sorted.length > 0 && (
+        <ProxyTable
+          proxies={sorted}
+          visibleColumns={visibleColumns}
+          sortColumn={sortColumn}
+          sortDir={sortDir}
+          onSort={handleSort}
+          onCopy={(proxy) => void handleCopy(proxy)}
+          onQr={setQrProxy}
+          onPin={handlePin}
+          pinningIds={pinningIds}
+        />
+      )}
+
+      <div aria-live="polite" role="status" className="sr-only">
+        {message}
+      </div>
+      {message && (
+        <div
+          aria-hidden="true"
+          className="pointer-events-none fixed bottom-5 left-1/2 -translate-x-1/2 rounded-md border border-border bg-surface-raised px-4 py-2 text-label text-foreground shadow-popover duration-base motion-safe:animate-in motion-safe:fade-in motion-safe:slide-in-from-bottom-2"
+        >
+          {message}
+        </div>
+      )}
+
+      {qrProxy && <QRModal proxy={qrProxy} onClose={() => setQrProxy(null)} onCopy={(proxy) => void handleCopy(proxy)} />}
     </div>
   );
 }

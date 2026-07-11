@@ -497,6 +497,16 @@ T8 (pure parser) and the T9→T10 engine pair are independent and may be built i
 - **Not doing:** blacklist status semantics (T23); source-channel/last-tested columns are frontend (T21).
 
 ### T21 — S1 table full control + row actions (copy/QR/pin)  *(chunk C2, part 2 — frontend)*
+- **Status:** DONE (headless-verified via Playwright against the built app + a seeded 300-row
+  dev DB: search narrows rows, protocol/country/pinned-only/sort work client-side, status filter
+  round-trips to T20's `?status=`, virtualization renders ~35 `<tr>`s of 300 and stays bounded on
+  scroll, Copy → clipboard + toast, QR modal opens/closes (Esc), Pin `PATCH` persists — backend
+  suite still 115 passed. Two out-of-list deviations, both justified/documented in-file: added
+  `qrcode-generator` dep (QRModal.tsx has no other way to render a real scannable code without
+  `package.json`), and fixed `AppShell.tsx`'s `min-h-screen`→`h-screen` (a pre-existing layout gap
+  that silently defeated virtualization — `min-height` never bounded the scroll region). Also
+  extended `lib/api.ts` (`useProxies` status param + `usePinProxy`) since Toolbar/RowActions can't
+  call `fetch` directly per CONVENTIONS.md.)
 - **Objective:** The full S1 table experience: toolbar (search/filters/pinned-only/columns),
   sortable virtualized table with all columns, and hover row actions (Copy, QR modal, Pin).
 - **Inputs:** UX S1 toolbar+table+row actions + F2/F4, DESIGN.md, NFR-5, AC-V3/V4(partial).
