@@ -29,6 +29,7 @@ import threading
 import time
 from collections.abc import Iterator
 from pathlib import Path
+from typing import Literal
 
 import pytest
 from fastapi.testclient import TestClient
@@ -295,6 +296,10 @@ def _seed_working_proxy(
     raw_uri: str,
     latency_ms: int,
     first_channel: int | None = None,
+    protocol: Literal["vmess", "vless", "trojan", "ss"] = "vless",
+    address: str = "host.example.com",
+    remark: str | None = "A Node",
+    country_code: str | None = None,
 ) -> None:
     conn = client.app.state.db  # type: ignore[union-attr]
     now = int(time.time())
@@ -304,16 +309,17 @@ def _seed_working_proxy(
             repo.ProxyUpsert(
                 identity=identity,
                 raw_uri=raw_uri,
-                protocol="vless",
-                address="host.example.com",
+                protocol=protocol,
+                address=address,
                 port=443,
-                remark="A Node",
+                remark=remark,
                 transport="ws",
                 security="tls",
                 latency_ms=latency_ms,
                 first_channel=first_channel,
                 first_seen=now,
                 last_tested=now,
+                country_code=country_code,
             )
         ],
     )
@@ -352,6 +358,136 @@ def test_get_proxies_defaults_to_working_and_includes_raw_uri(client: TestClient
     assert row["first_channel_title"] == "Source Channel"
     assert row["latency_ms"] == 50
     assert row["pinned"] is False
+
+
+# --- GET /api/proxies query params (T20) ------------------------------------
+
+
+def test_get_proxies_filters_by_protocol(client: TestClient) -> None:
+    _seed_working_proxy(
+        client, identity="id-vless", raw_uri="vless://a#A", latency_ms=10, protocol="vless"
+    )
+    _seed_working_proxy(
+        client, identity="id-trojan", raw_uri="trojan://b#B", latency_ms=20, protocol="trojan"
+    )
+
+    response = client.get("/api/proxies", params={"protocol": "vless"})
+
+    assert response.status_code == 200
+    body = response.json()
+    assert len(body) == 1
+    assert body[0]["id"] and body[0]["protocol"] == "vless"
+
+
+def test_get_proxies_filters_by_country(client: TestClient) -> None:
+    _seed_working_proxy(
+        client, identity="id-de", raw_uri="vless://a#A", latency_ms=10, country_code="DE"
+    )
+    _seed_working_proxy(
+        client, identity="id-fr", raw_uri="vless://b#B", latency_ms=20, country_code="FR"
+    )
+
+    response = client.get("/api/proxies", params={"country": "DE"})
+
+    assert response.status_code == 200
+    body = response.json()
+    assert len(body) == 1
+    assert body[0]["country_code"] == "DE"
+
+
+def test_get_proxies_search_matches_remark_address_and_channel(client: TestClient) -> None:
+    _seed_channel(client, 2001, "Foo Channel")
+    _seed_working_proxy(
+        client,
+        identity="id-remark",
+        raw_uri="vless://a#A",
+        latency_ms=10,
+        remark="foo remark",
+        address="unrelated.example.com",
+    )
+    _seed_working_proxy(
+        client,
+        identity="id-address",
+        raw_uri="vless://b#B",
+        latency_ms=20,
+        remark=None,
+        address="foo.example.com",
+    )
+    _seed_working_proxy(
+        client,
+        identity="id-channel",
+        raw_uri="vless://c#C",
+        latency_ms=30,
+        remark=None,
+        address="unrelated2.example.com",
+        first_channel=2001,
+    )
+    _seed_working_proxy(
+        client,
+        identity="id-nomatch",
+        raw_uri="vless://d#D",
+        latency_ms=40,
+        remark="bar",
+        address="unrelated3.example.com",
+    )
+
+    response = client.get("/api/proxies", params={"search": "foo"})
+
+    assert response.status_code == 200
+    ids = {row["id"] for row in response.json()}
+    matched_identities = {"id-remark", "id-address", "id-channel"}
+    assert len(ids) == len(matched_identities)
+
+
+def test_get_proxies_sort_and_dir_order_with_pinned_floated_to_top(client: TestClient) -> None:
+    _seed_working_proxy(client, identity="id-fast", raw_uri="vless://a#A", latency_ms=10)
+    _seed_working_proxy(client, identity="id-slow", raw_uri="vless://b#B", latency_ms=50)
+    _seed_working_proxy(client, identity="id-mid", raw_uri="vless://c#C", latency_ms=30)
+    conn = client.app.state.db  # type: ignore[union-attr]
+    slow_id = conn.execute(
+        "SELECT id FROM proxies WHERE identity = 'id-slow'"
+    ).fetchone()["id"]
+    assert repo.set_proxy_pinned(conn, slow_id, True) == "working"
+
+    asc = client.get("/api/proxies", params={"sort": "latency_ms", "dir": "asc"}).json()
+    # Pinned (id-slow, 50ms) floats to top despite asc sort putting it last
+    # among the un-pinned ordering (T20 AC).
+    assert asc[0]["id"] == slow_id
+    assert [row["latency_ms"] for row in asc[1:]] == [10, 30]
+
+    desc = client.get("/api/proxies", params={"sort": "latency_ms", "dir": "desc"}).json()
+    assert desc[0]["id"] == slow_id
+    assert [row["latency_ms"] for row in desc[1:]] == [30, 10]
+
+
+# --- PATCH /api/proxies/{id} (T20) ------------------------------------------
+
+
+def test_patch_proxy_pinned_persists_and_floats_to_top_on_default_query(
+    client: TestClient,
+) -> None:
+    _seed_working_proxy(client, identity="id-fast", raw_uri="vless://a#A", latency_ms=10)
+    _seed_working_proxy(client, identity="id-slow", raw_uri="vless://b#B", latency_ms=50)
+    conn = client.app.state.db  # type: ignore[union-attr]
+    slow_id = conn.execute(
+        "SELECT id FROM proxies WHERE identity = 'id-slow'"
+    ).fetchone()["id"]
+
+    response = client.patch(f"/api/proxies/{slow_id}", json={"pinned": True})
+
+    assert response.status_code == 200
+    assert response.json() == {"id": slow_id, "pinned": True, "status": "working"}
+
+    default = client.get("/api/proxies").json()
+    assert default[0]["id"] == slow_id
+    assert default[0]["pinned"] is True
+
+
+def test_patch_proxy_unknown_id_returns_404(client: TestClient) -> None:
+    response = client.patch("/api/proxies/999999", json={"pinned": True})
+
+    assert response.status_code == 404
+    assert response.json()["error"]["code"] == "not_found"
 
 
 # --- GET /sub ----------------------------------------------------------------

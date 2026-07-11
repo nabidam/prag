@@ -40,6 +40,8 @@ from app.api.models import (
     CodeRequest,
     PasswordRequest,
     PhoneRequest,
+    ProxyPatchRequest,
+    ProxyPatchResponse,
     ProxyResponse,
     ScanStartResponse,
     ScanStatusResponse,
@@ -108,6 +110,16 @@ class ChannelNotFound(Exception):
 
     def __str__(self) -> str:
         return f"channel {self.channel_id} not found"
+
+
+@dataclass(frozen=True)
+class ProxyNotFound(Exception):
+    """`PATCH /api/proxies/{id}` targeted an id with no `proxies` row."""
+
+    proxy_id: int
+
+    def __str__(self) -> str:
+        return f"proxy {self.proxy_id} not found"
 
 
 @router.get("/status", response_model_exclude_none=True)
@@ -220,15 +232,16 @@ async def patch_channel(
     return ChannelPatchResponse(id=channel_id, enabled=body.enabled)
 
 
-# --- Scans / proxies / subscription (T12, ARCH §4) -------------------------
+# --- Scans / proxies / subscription (T12, T20, ARCH §4) --------------------
 #
 # T12's explicit endpoint list is POST /api/scan, GET /api/scan/status,
 # GET /api/proxies, GET /sub, GET /api/export — NOT `POST /api/backfill`
 # (ARCH §4 lists it in the same "Scans" table, but the scheduler's backfill
 # path doesn't exist yet; `scheduler/loop.py`'s own module docstring names
-# it T26 scope) and NOT `PATCH /api/proxies/{id}` (TASKS.md T20: pin/
-# blacklist + the repo filtering it depends on). Both are simplest read as
-# separate later tasks, not part of this chunk.
+# it T26 scope), which stays a separate later task. T20 adds the
+# `status/protocol/country/search/sort/dir` query params on `GET
+# /api/proxies` and `PATCH /api/proxies/{id}` (pin only — blacklist status
+# semantics are T23, TASKS.md T20 "Not doing").
 
 
 def _scheduler(request: Request) -> Scheduler:
@@ -333,16 +346,49 @@ def _to_proxy_response(row: repo.ProxyRow) -> ProxyResponse:
 
 
 @scan_router.get("/proxies")
-async def get_proxies(request: Request) -> list[ProxyResponse]:
-    """`GET /api/proxies` (ARCH §4) — default (and, at T12, only) view:
-    `status=working`. Query-param filtering/sorting (`protocol`, `country`,
-    `search`, `sort`, `dir`) is T20 scope (task's explicit "Not doing"), so
-    this route accepts none of them yet and always calls `repo.list_proxies`
-    with its default. All SQL stays in `pool/repo.py`.
+async def get_proxies(
+    request: Request,
+    status: repo.ProxyStatus = "working",
+    protocol: Literal["vmess", "vless", "trojan", "ss"] | None = None,
+    country: str | None = None,
+    search: str | None = None,
+    sort: str = "latency_ms",
+    dir: str = "asc",
+) -> list[ProxyResponse]:
+    """`GET /api/proxies` (ARCH §4, T20) — `status/protocol/country/search/
+    sort/dir` all optional, default `status=working`. `sort`/`dir` are
+    plain `str` (not `Literal`) rather than FastAPI-validated enums: ARCH §4
+    documents no error response for this endpoint, so an unrecognized value
+    falls back to the default inside `repo.list_proxies` instead of 400ing
+    (see that function's `_SORT_COLUMNS` docstring). All SQL stays in
+    `pool/repo.py`.
     """
     conn = _db(request)
-    rows = repo.list_proxies(conn)
+    rows = repo.list_proxies(
+        conn,
+        status=status,
+        protocol=protocol,
+        country=country,
+        search=search,
+        sort=sort,
+        sort_dir=dir,
+    )
     return [_to_proxy_response(row) for row in rows]
+
+
+@scan_router.patch("/proxies/{proxy_id}")
+async def patch_proxy(
+    proxy_id: int, body: ProxyPatchRequest, request: Request
+) -> ProxyPatchResponse:
+    """`PATCH /api/proxies/{id}` (ARCH §4) — T20 slice: `pinned` only.
+    Blacklist `status` mutation is T23 (TASKS.md T20 "Not doing"); `status`
+    is still echoed in the response per the ARCH §4 shape, unchanged.
+    """
+    conn = _db(request)
+    status = repo.set_proxy_pinned(conn, proxy_id, body.pinned)
+    if status is None:
+        raise ProxyNotFound(proxy_id)
+    return ProxyPatchResponse(id=proxy_id, pinned=body.pinned, status=status)
 
 
 @scan_router.get("/export")
@@ -418,4 +464,8 @@ def register_exception_handlers(app: FastAPI) -> None:
 
     @app.exception_handler(ChannelNotFound)
     async def _handle_channel_not_found(request: Request, exc: ChannelNotFound) -> JSONResponse:
+        return _error(404, "not_found", str(exc))
+
+    @app.exception_handler(ProxyNotFound)
+    async def _handle_proxy_not_found(request: Request, exc: ProxyNotFound) -> JSONResponse:
         return _error(404, "not_found", str(exc))

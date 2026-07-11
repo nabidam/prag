@@ -476,6 +476,8 @@ T8 (pure parser) and the T9→T10 engine pair are independent and may be built i
 - **Not doing:** no external geo API.
 
 ### T20 — Proxies query params + repo filtering/sorting  *(chunk C2, part 1 — backend)*
+- **Status:** DONE (headless-verified: 7 new backend tests — protocol/country/search filters,
+  sort+dir with pinned-floats-to-top, PATCH pinned persist/404 — full suite 115 passed)
 - **Objective:** Extend `GET /api/proxies` to honor `status/protocol/country/search/sort/dir` and
   add `PATCH /api/proxies/{id} {pinned}`, all in the repo SQL layer.
 - **Inputs:** ARCH §4 (proxies query + PATCH), §3 (covering index), FR-25/26.

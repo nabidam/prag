@@ -165,3 +165,25 @@ class ProxyResponse(BaseModel):
     first_channel_title: str | None = None
     last_tested: int | None = None
     raw_uri: str
+
+
+class ProxyPatchRequest(BaseModel):
+    """`PATCH /api/proxies/{id}` body (ARCH §4). ARCH's full contract is
+    `{pinned?: bool, status?: "blacklisted"|"untested"}`, but T20's explicit
+    "Not doing" defers blacklist `status` semantics to T23 — this request
+    model only accepts the `pinned` half T20 implements.
+    """
+
+    pinned: bool
+
+
+class ProxyPatchResponse(BaseModel):
+    """`PATCH /api/proxies/{id}` response shape (ARCH §4): `{id, pinned,
+    status}`. `status` is always echoed back (unchanged at T20, since this
+    task never writes it) so the shape matches ARCH §4 exactly ahead of T23
+    adding real status mutation.
+    """
+
+    id: int
+    pinned: bool
+    status: Literal["untested", "working", "dead", "blacklisted"]

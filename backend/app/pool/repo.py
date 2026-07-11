@@ -2,7 +2,9 @@
 
 T0 scope: the settings table (seed/get). T6 adds `channels` seed/list/patch.
 T11 adds `proxies` dedup-upsert + a minimal working-set list, plus the
-channel scan-bookkeeping update the scheduler calls after each scan.
+channel scan-bookkeeping update the scheduler calls after each scan. T20
+extends `list_proxies` with the full filter/sort surface and adds the pin
+mutation backing `PATCH /api/proxies/{id}`.
 """
 
 from __future__ import annotations
@@ -11,7 +13,7 @@ import sqlite3
 import time
 from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import Literal
+from typing import Any, Literal
 
 # Defaults seeded on first startup if absent (ARCHITECTURE §3/§8).
 # live_forward_started_at is stamped with "now" the first time it is
@@ -329,13 +331,44 @@ class ProxyRow:
 
 ProxyStatus = Literal["untested", "working", "dead", "blacklisted"]
 
+# Whitelisted sort columns for `GET /api/proxies?sort=` (ARCH §4). `sort`
+# selects a raw SQL identifier for the ORDER BY clause and can't be
+# parameterized like a value, so only names in this map ever reach the
+# query string. ARCH §4 documents no error response for this endpoint, so
+# an unrecognized `sort` (or `dir`) falls back to the default rather than
+# raising — same reasoning as the falls-back-to-default reads below.
+_SORT_COLUMNS: dict[str, str] = {
+    "latency_ms": "p.latency_ms",
+    "speed_kbps": "p.speed_kbps",
+    "address": "p.address",
+    "protocol": "p.protocol",
+    "status": "p.status",
+    "country_code": "p.country_code",
+    "last_tested": "p.last_tested",
+}
 
-def list_proxies(conn: sqlite3.Connection, *, status: ProxyStatus = "working") -> list[ProxyRow]:
-    """Minimal proxy list, filtered by `status` (default `working`, matching
-    `GET /api/proxies`'s default — ARCH §4). Ordered the same way as
-    `idx_proxies_working` (pinned desc, latency asc) so the default working
-    view is already sorted usefully. Full search/sort/protocol/country
-    filters are T20 scope — kept minimal here for T12/T13 to build on.
+
+def list_proxies(
+    conn: sqlite3.Connection,
+    *,
+    status: ProxyStatus = "working",
+    protocol: str | None = None,
+    country: str | None = None,
+    search: str | None = None,
+    sort: str = "latency_ms",
+    sort_dir: str = "asc",
+) -> list[ProxyRow]:
+    """Filtered/sorted proxy list — backs `GET /api/proxies` (ARCH §4, T20).
+
+    `status` defaults to `working` (ARCH §4 default). `protocol`/`country`
+    are exact-match filters (falsy/`None` = no filter). `search` matches
+    `remark`, `address`, or the joined-in channel title as a case-
+    insensitive substring (T20 AC: "matches remark/address/channel").
+    `sort` picks a column via `_SORT_COLUMNS` (unrecognized -> `latency_ms`,
+    see that map's docstring); `sort_dir` is `"desc"` or anything else ->
+    `"asc"`. Pinned rows are always floated to the top regardless of sort
+    (T20 AC), matching `idx_proxies_working`'s (status, pinned DESC, ...)
+    shape so the default query still hits that covering index.
 
     LEFT JOINs `channels` so `first_channel_title` (ARCH §4 response shape)
     comes back in the same query — no per-row N+1 lookup from the route. A
@@ -343,18 +376,32 @@ def list_proxies(conn: sqlite3.Connection, *, status: ProxyStatus = "working") -
     channel — the FK is `ON DELETE SET NULL`, ARCH §3) simply gets a `NULL`
     title.
     """
+    where = ["p.status = ?"]
+    params: list[Any] = [status]
+    if protocol:
+        where.append("p.protocol = ?")
+        params.append(protocol)
+    if country:
+        where.append("p.country_code = ?")
+        params.append(country)
+    if search:
+        where.append("(p.remark LIKE ? OR p.address LIKE ? OR c.title LIKE ?)")
+        like = f"%{search}%"
+        params.extend([like, like, like])
+    sort_column = _SORT_COLUMNS.get(sort, _SORT_COLUMNS["latency_ms"])
+    order_dir = "DESC" if sort_dir == "desc" else "ASC"
     rows = conn.execute(
-        """
+        f"""
         SELECT p.id, p.identity, p.raw_uri, p.protocol, p.address, p.port, p.remark,
                p.transport, p.security, p.status, p.latency_ms, p.speed_kbps,
                p.country_code, p.pinned, p.first_channel, c.title AS first_channel_title,
                p.first_seen, p.last_tested, p.fail_count
         FROM proxies p
         LEFT JOIN channels c ON c.id = p.first_channel
-        WHERE p.status = ?
-        ORDER BY p.pinned DESC, p.latency_ms ASC
+        WHERE {" AND ".join(where)}
+        ORDER BY p.pinned DESC, {sort_column} {order_dir}
         """,
-        (status,),
+        params,
     ).fetchall()
     return [
         ProxyRow(
@@ -380,3 +427,22 @@ def list_proxies(conn: sqlite3.Connection, *, status: ProxyStatus = "working") -
         )
         for row in rows
     ]
+
+
+def set_proxy_pinned(conn: sqlite3.Connection, proxy_id: int, pinned: bool) -> ProxyStatus | None:
+    """Set `proxies.pinned` by id — backs the `pinned` half of `PATCH
+    /api/proxies/{id}` (T20; `status` blacklist semantics are T23 scope per
+    TASKS.md's "Not doing"). SELECT-first, not `UPDATE ... RETURNING` — same
+    SQLite-build-compatibility reasoning `mark_proxy_dead` documents above.
+
+    Returns the row's current `status` (so the route can echo ARCH §4's
+    `{id, pinned, status}` response without a second query) if a row with
+    that id exists, else `None` (404 mapping in the route).
+    """
+    row = conn.execute("SELECT status FROM proxies WHERE id = ?", (proxy_id,)).fetchone()
+    if row is None:
+        return None
+    conn.execute("UPDATE proxies SET pinned = ? WHERE id = ?", (int(pinned), proxy_id))
+    conn.commit()
+    status: ProxyStatus = row["status"]
+    return status
