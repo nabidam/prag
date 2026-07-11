@@ -295,10 +295,11 @@ async def start_scan(request: Request) -> ScanStartResponse:
 async def scan_status(request: Request) -> ScanStatusResponse:
     """`GET /api/scan/status` (ARCH §4) — reads the scheduler's live
     progress; no SQL, no session requirement (ARCH §4 lists no errors for
-    this endpoint). `next_scan_at` (the periodic timer, T17) and
-    `flood_wait_until` (in-scan FloodWait surfacing, a later chunk) are
-    always `None` at T12 — see `ScanStatusResponse` for why they're still
-    always included rather than omitted.
+    this endpoint). `next_scan_at` now reflects the scheduler's real
+    periodic schedule (T17 — the StatusStrip derives its countdown from
+    it). `flood_wait_until` (in-scan FloodWait surfacing, a later chunk)
+    stays always `None` for now — see `ScanStatusResponse` for why it's
+    still always included rather than omitted.
     """
     scheduler = _scheduler(request)
     return ScanStatusResponse(
@@ -306,7 +307,7 @@ async def scan_status(request: Request) -> ScanStatusResponse:
         channel=scheduler.channel,
         tested=scheduler.tested,
         total=scheduler.total,
-        next_scan_at=None,
+        next_scan_at=scheduler.next_scan_at,
         flood_wait_until=None,
     )
 

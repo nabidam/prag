@@ -11,9 +11,8 @@ SQL). This module holds no SQL itself and never imports Telethon — it only
 calls the `telegram`/`testing`/`pool` service objects/functions, per the
 ARCH §2 boundary rule.
 
-Not built here (later chunks): the periodic timer (T17), live-forward
-(T17/T26), revalidation of the already-working set (FR-19's second half),
-geo lookup, and backfill's user-chosen window (T26).
+Not built here (later chunks): geo lookup, and backfill's user-chosen
+window (T26).
 
 T15 adds best-effort WS event publishing (ARCH §4 WS table, §6 dependency
 graph): `status` frames at scan phase transitions and one `proxy_upsert`
@@ -28,6 +27,22 @@ not `api/events.py` (a plain pub/sub primitive with no business logic).
 `events` defaults to `None` so every existing `Scheduler(...)` call site in
 `test_scheduler.py`/`test_scan_routes.py` keeps compiling unchanged; a
 `None` hub makes every publish a no-op.
+
+T17 adds the unattended periodic loop (`run_periodic()`), revalidation of
+the already-working set (`revalidate_working_set()`, FR-19's second half),
+and the live-forward ingest path (`handle_new_message()`, FR-3/18). The
+periodic loop and live-forward path are both started/wired from
+`main.py`'s lifespan (an authorized deviation from this task's predicted
+file list — see TASKS.md T17). Revalidation is deliberately only ever run
+from the periodic cycle, not from the manual `run_scan()` path (`POST
+/api/scan`) — the task's own design guidance frames "periodic cycle =
+catch-up + revalidation" as the periodic loop's shape, and `run_scan()`'s
+existing contract (no revalidation) is already relied on by T11/T12/T15's
+tests, so changing it here would be an unrequested behavior change on a
+frozen contract rather than an ambiguity to resolve simplest-interpretation
+style. Live-forward is a lightweight, best-effort path that never takes
+the single-scan lock (a live message must not queue behind a scheduled
+scan cycle).
 """
 
 from __future__ import annotations
@@ -79,6 +94,32 @@ def _proxy_row_to_upsert_payload(row: repo.ProxyRow) -> dict[str, Any]:
         "last_tested": row.last_tested,
         "raw_uri": row.raw_uri,
     }
+
+
+# T17: matches `pool/repo.py`'s seeded default for `scan_interval_min` —
+# the fallback used both for a fresh `Scheduler`'s very first `next_scan_at`
+# estimate (before `run_periodic()` has completed even one iteration) and
+# for a corrupted/missing settings row mid-run (ARCH §7: a bad settings
+# value must never crash the unattended loop).
+_DEFAULT_SCAN_INTERVAL_MIN = 15
+
+
+def _read_scan_interval_min(conn: sqlite3.Connection) -> int:
+    """Read `scan_interval_min` fresh from settings (AC-V6/FR-31 — re-read
+    at the start of every cycle so a saved settings change applies
+    starting the NEXT cycle, never mid-cycle), falling back to the seeded
+    default on a missing or non-numeric/non-positive value rather than
+    raising.
+    """
+    value = repo.get_setting(conn, "scan_interval_min")
+    if value is None:
+        return _DEFAULT_SCAN_INTERVAL_MIN
+    try:
+        parsed = int(value)
+    except ValueError:
+        logger.warning("scheduler.invalid_scan_interval_min value=%r", value)
+        return _DEFAULT_SCAN_INTERVAL_MIN
+    return parsed if parsed > 0 else _DEFAULT_SCAN_INTERVAL_MIN
 
 
 @dataclass(frozen=True)
@@ -134,10 +175,20 @@ class Scheduler:
         # still enough for the REST status poll to visibly ADVANCE across a
         # scan's phases: idle -> scanning -> testing(total known, tested=0)
         # -> testing(tested==total) -> idle.
-        self._state: Literal["idle", "scanning", "testing"] = "idle"
+        self._state: Literal["idle", "scanning", "testing", "revalidating"] = "idle"
         self._channel: int | None = None
         self._tested = 0
         self._total = 0
+        # T17: seeded eagerly here (a direct, synchronous, one-time SQL
+        # read — `__init__` isn't async, so this can't `asyncio.to_thread`
+        # like the rest of this module does) so `next_scan_at` is already a
+        # real future timestamp the instant a `Scheduler` exists, not only
+        # once `run_periodic()`'s first loop iteration has run. That matters
+        # for tests that construct a `Scheduler` directly and immediately
+        # read `GET /api/scan/status` (see TASKS.md T17 test-safety note),
+        # and it means the value is correct even in the brief window before
+        # `main.py`'s lifespan gets a chance to schedule the periodic task.
+        self._next_scan_at: int = int(time.time()) + _read_scan_interval_min(self._conn) * 60
 
     @property
     def is_scanning(self) -> bool:
@@ -153,12 +204,13 @@ class Scheduler:
         return self._queued
 
     @property
-    def state(self) -> Literal["idle", "scanning", "testing"]:
-        """Current scan phase (T12 status poll `state` field). `idle`
+    def state(self) -> Literal["idle", "scanning", "testing", "revalidating"]:
+        """Current scan phase (T12/T17 status poll `state` field). `idle`
         between scans; `scanning` while reading channel history;
-        `testing` while the test engine batch is running.
-        `revalidating`/`backfilling` (ARCH §4's other two states) aren't
-        reachable yet — those are T17/T26 scope.
+        `testing` while the test engine batch is running; `revalidating`
+        while the periodic cycle re-tests the working set (T17). ARCH §4's
+        remaining state, `backfilling`, still isn't reachable — that's
+        T26 scope.
         """
         return self._state
 
@@ -180,6 +232,17 @@ class Scheduler:
         (T12 status poll `total` field); `0` before that point."""
         return self._total
 
+    @property
+    def next_scan_at(self) -> int:
+        """Unix-seconds timestamp of the next scheduled periodic scan (T17
+        status poll `next_scan_at` field) — the frontend StatusStrip
+        derives its countdown from this. Always a real value, never
+        `None`: seeded from the current `scan_interval_min` setting at
+        construction time, then kept fresh every cycle by `run_periodic()`
+        (AC-V6/FR-31).
+        """
+        return self._next_scan_at
+
     def _publish(self, event_type: str, payload: Mapping[str, Any]) -> None:
         """Best-effort publish to the event hub (T15). `EventHub.publish`
         itself already never blocks/raises (`api/events.py`), but this is
@@ -196,9 +259,8 @@ class Scheduler:
 
     def _publish_status(self) -> None:
         """Publish the current phase as a `status` WS frame (ARCH §4 WS
-        table). `next_scan_at` is always `None` here — the periodic timer
-        that fills it in is T17 scope (this task's contract explicitly
-        pins it to `null` at T15).
+        table), including the real `next_scan_at` (T17 — always a live
+        value, see the `next_scan_at` property).
         """
         self._publish(
             "status",
@@ -207,7 +269,7 @@ class Scheduler:
                 "channel": self._channel,
                 "tested": self._tested,
                 "total": self._total,
-                "next_scan_at": None,
+                "next_scan_at": self._next_scan_at,
             },
         )
 
@@ -427,3 +489,286 @@ class Scheduler:
             working=working_count,
             dead=dead_count,
         )
+
+    # --- T17: unattended periodic loop + revalidation -----------------
+
+    async def run_periodic(self) -> None:
+        """The unattended periodic loop (ARCH §2/§7, FR-19/29/31, AC-V6).
+
+        Runs forever until cancelled — `main.py`'s lifespan holds this as a
+        tracked background `asyncio.Task` and cancels it cleanly on
+        shutdown (an authorized deviation from this task's predicted file
+        list, see TASKS.md T17). Each iteration: read `scan_interval_min`
+        FRESH from settings (AC-V6/FR-31 — a settings change saved mid-cycle
+        only takes effect starting the NEXT cycle), publish the freshly
+        computed `next_scan_at`, sleep until then, then run one cycle
+        (catch-up scan body + revalidation of the working set, FR-19).
+        Wrapped in try/except per cycle (ARCH §7 "the loop wraps each cycle
+        in try/except; ... the cycle continues") so one bad cycle — a DB
+        hiccup, an unexpected exception anywhere in catch-up/revalidation —
+        never kills the unattended loop; it's logged and the loop goes
+        right back to sleeping for the next interval.
+
+        Deliberately does NOT run a scan immediately on startup: sleeping
+        first, before the very first cycle, matches FR-29's "scans happen
+        unattended on an interval" (not "on every process start") and is
+        also TEST-SAFETY — this loop starts from `main.py`'s lifespan, so
+        pytest's `TestClient` apps start it too, and a short test run must
+        never race a real auto-fired scan. `next_scan_at` is still correct
+        immediately on startup regardless (see `Scheduler.__init__`), so
+        `GET /api/scan/status`/the StatusStrip countdown work from the very
+        first request.
+
+        `asyncio.sleep` is itself cancel-safe (a cancellation raises
+        `CancelledError` out of the sleep immediately, which — being a
+        `BaseException`, not caught by the `except Exception` below —
+        propagates straight out of this loop), which is what makes
+        `main.py`'s `task.cancel()` + await a clean shutdown.
+        """
+        while True:
+            interval_min = await asyncio.to_thread(_read_scan_interval_min, self._conn)
+            self._next_scan_at = int(time.time()) + interval_min * 60
+            self._publish_status()
+            await asyncio.sleep(interval_min * 60)
+            try:
+                await self._run_periodic_cycle()
+            except Exception:
+                logger.exception("scheduler.periodic_cycle_failed")
+
+    async def _run_periodic_cycle(self) -> None:
+        """One periodic cycle: the catch-up scan body, then revalidation of
+        the working set — both under the single-scan lock (ARCH §7 "the
+        single-scan lock is always released in `finally`") so a periodic
+        cycle can never interleave with a concurrent manual `run_scan()`
+        call, and vice versa (this task's "must not overlap a manual scan"
+        AC).
+
+        Unlike `run_scan()`'s non-blocking locked-check-then-bail (built so
+        a second `POST /api/scan` gets an instant "queued" HTTP response),
+        this simply awaits the lock: a periodic cycle has no caller waiting
+        on fast feedback, so blocking until any concurrent manual scan
+        finishes, then still running, is the simplest safe behavior. If a
+        manual `run_scan()` arrives WHILE this cycle holds the lock, its own
+        existing `self._lock.locked()` check sees it locked and reports
+        "queued" exactly as it already does for two overlapping manual
+        scans — no changes needed there.
+        """
+        async with self._lock:
+            self._state = "scanning"
+            self._channel = None
+            self._tested = 0
+            self._total = 0
+            try:
+                scan_result = await self._run_scan_body()
+                await self.revalidate_working_set()
+                logger.info(
+                    "scheduler.periodic_cycle_done channels=%d working=%d dead=%d",
+                    scan_result.channels_scanned,
+                    scan_result.working,
+                    scan_result.dead,
+                )
+            finally:
+                self._state = "idle"
+                self._channel = None
+                self._tested = 0
+                self._total = 0
+                self._publish_status()
+
+    async def revalidate_working_set(self) -> None:
+        """FR-19's second half: re-test every currently `working` proxy;
+        anything that no longer passes is flipped to `dead` (`pool/repo.py`
+        `mark_proxy_dead`, this task's authorized repo.py deviation, see
+        TASKS.md T17) and dropped live via a `proxy_remove {id}` WS frame
+        (AC-2). Not prefixed with `_` (unlike this module's other internal
+        phase helpers) so tests can drive it directly without waiting on a
+        full periodic cycle — the same testability reasoning `run_scan()`
+        already gets as this module's other public entry point.
+
+        Reuses the exact seams catch-up uses: `repo.list_proxies`,
+        `parser.extract.extract_configs` re-parsing each row's stored
+        `raw_uri` back into a `ParsedConfig` (lossless — `extract.py` is
+        pure and `raw_uri` is stored/served byte-for-byte verbatim, ARCH
+        §9, so re-parsing it reconstructs the exact config originally
+        tested), and `testing.engine.test_configs`.
+
+        Only ever called from `_run_periodic_cycle`, under the single-scan
+        lock — never from the manual `run_scan()` path (see this module's
+        docstring for why revalidation isn't bolted onto that contract).
+        """
+        self._state = "revalidating"
+        self._channel = None
+        working_rows = await asyncio.to_thread(repo.list_proxies, self._conn, status="working")
+
+        configs_by_identity: dict[str, ParsedConfig] = {}
+        rows_by_identity: dict[str, repo.ProxyRow] = {}
+        for row in working_rows:
+            parsed = extract_configs(row.raw_uri)
+            if not parsed:
+                # A stored raw_uri that no longer re-parses shouldn't
+                # happen (the parser is deterministic/pure over the same
+                # stored bytes) — skipped defensively rather than crashing
+                # the cycle (ARCH §7).
+                logger.warning(
+                    "scheduler.revalidate_reparse_failed id=%s identity=%s", row.id, row.identity
+                )
+                continue
+            cfg = parsed[0]
+            configs_by_identity[cfg.identity] = cfg
+            rows_by_identity[cfg.identity] = row
+
+        self._total = len(configs_by_identity)
+        self._tested = 0
+        self._publish_status()
+        if not configs_by_identity:
+            return
+
+        settings = await asyncio.to_thread(repo.get_all_settings, self._conn)
+        results = await test_configs(
+            list(configs_by_identity.values()),
+            xray_bin=self._xray_bin,
+            test_workers=int(settings["test_workers"]),
+            connect_timeout_s=float(settings["connect_timeout_s"]),
+            probe_timeout_s=float(settings["probe_timeout_s"]),
+            probe_url=settings["probe_url"],
+        )
+        self._tested = len(results)
+        self._publish_status()
+
+        now = int(time.time())
+        still_working: list[repo.ProxyUpsert] = []
+        dropped = 0
+        for result in results:
+            row = rows_by_identity[result.identity]
+            if result.status == "dead":
+                dead_id = await asyncio.to_thread(
+                    repo.mark_proxy_dead, self._conn, result.identity, tested_at=now
+                )
+                if dead_id is not None:
+                    dropped += 1
+                    self._publish("proxy_remove", {"id": dead_id})
+                continue
+            cfg = configs_by_identity[result.identity]
+            still_working.append(
+                repo.ProxyUpsert(
+                    identity=result.identity,
+                    raw_uri=cfg.raw_uri,
+                    protocol=cfg.protocol,
+                    address=cfg.address,
+                    port=cfg.port,
+                    remark=cfg.remark,
+                    transport=cfg.transport,
+                    security=cfg.security,
+                    latency_ms=result.latency_ms,
+                    first_channel=row.first_channel,
+                    first_seen=row.first_seen,
+                    last_tested=now,
+                )
+            )
+
+        if still_working:
+            # Refreshes latency_ms/last_tested on the still-working rows
+            # (via upsert_working_proxies's on-conflict update — see that
+            # function's docstring); re-publish proxy_upsert for exactly
+            # the rows this revalidation batch touched, same pattern the
+            # catch-up phase uses above.
+            await asyncio.to_thread(repo.upsert_working_proxies, self._conn, still_working)
+            touched = {u.identity for u in still_working}
+            refreshed_rows = await asyncio.to_thread(
+                repo.list_proxies, self._conn, status="working"
+            )
+            for row in refreshed_rows:
+                if row.identity in touched:
+                    self._publish("proxy_upsert", _proxy_row_to_upsert_payload(row))
+
+        logger.info(
+            "scheduler.revalidate_done total=%d dropped=%d refreshed=%d",
+            len(configs_by_identity),
+            dropped,
+            len(still_working),
+        )
+
+    # --- T17: live-forward ingest ---------------------------------------
+
+    async def handle_new_message(self, chat_id: int, text: str) -> None:
+        """The live-forward callback (FR-3/18) — registered on the telegram
+        service via `telegram.set_new_message_handler(self.handle_new_message)`
+        from `main.py`'s lifespan (authorized deviation, see TASKS.md T17).
+        `telegram/client.py` invokes this for every new text message on
+        every dialog; it never imports this module (ARCH §2 boundary rule
+        — the wiring only ever runs scheduler -> telegram), so this is the
+        one place that decides whether `chat_id` is a known, ENABLED
+        channel before doing anything.
+
+        Deliberately does NOT take the single-scan lock: FR-3 wants a live
+        message ingested promptly, not queued behind a scheduled scan
+        cycle. This is a lightweight, best-effort path — every failure is
+        logged and swallowed (ARCH §7) so one bad message, or a transient
+        test-engine hiccup, can never affect the rest of the app or take
+        down Telethon's own event-dispatch loop (which awaits this
+        coroutine directly).
+
+        Does not bump `channels.last_scanned`/`configs_found` — those are
+        catch-up bookkeeping for `run_scan()`'s "read history since
+        last_scanned" window; a live-forwarded message isn't part of that
+        window. The next catch-up scan may therefore re-read the same
+        message from history and re-test it, but `upsert_working_proxies`'s
+        dedup-by-identity makes that a harmless no-op (a fresh
+        latency_ms/last_tested refresh, not a duplicate row).
+        """
+        try:
+            await self._handle_new_message_unsafe(chat_id, text)
+        except Exception:
+            logger.exception("scheduler.live_forward_failed chat_id=%s", chat_id)
+
+    async def _handle_new_message_unsafe(self, chat_id: int, text: str) -> None:
+        """The actual live-forward body; see `handle_new_message` for the
+        try/except boundary around this.
+        """
+        channels = await asyncio.to_thread(repo.list_channels, self._conn)
+        enabled_ids = {c.id for c in channels if c.enabled}
+        if chat_id not in enabled_ids:
+            return
+
+        configs = extract_configs(text)
+        if not configs:
+            return
+
+        settings = await asyncio.to_thread(repo.get_all_settings, self._conn)
+        results = await test_configs(
+            configs,
+            xray_bin=self._xray_bin,
+            test_workers=int(settings["test_workers"]),
+            connect_timeout_s=float(settings["connect_timeout_s"]),
+            probe_timeout_s=float(settings["probe_timeout_s"]),
+            probe_url=settings["probe_url"],
+        )
+
+        configs_by_identity = {cfg.identity: cfg for cfg in configs}
+        now = int(time.time())
+        working_upserts = [
+            repo.ProxyUpsert(
+                identity=result.identity,
+                raw_uri=configs_by_identity[result.identity].raw_uri,
+                protocol=configs_by_identity[result.identity].protocol,
+                address=configs_by_identity[result.identity].address,
+                port=configs_by_identity[result.identity].port,
+                remark=configs_by_identity[result.identity].remark,
+                transport=configs_by_identity[result.identity].transport,
+                security=configs_by_identity[result.identity].security,
+                latency_ms=result.latency_ms,
+                first_channel=chat_id,
+                first_seen=now,
+                last_tested=now,
+            )
+            for result in results
+            if result.status == "working"
+        ]
+        if not working_upserts:
+            return
+
+        await asyncio.to_thread(repo.upsert_working_proxies, self._conn, working_upserts)
+        touched = {u.identity for u in working_upserts}
+        working_rows = await asyncio.to_thread(repo.list_proxies, self._conn, status="working")
+        for row in working_rows:
+            if row.identity in touched:
+                self._publish("proxy_upsert", _proxy_row_to_upsert_payload(row))

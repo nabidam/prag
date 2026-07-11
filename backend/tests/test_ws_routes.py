@@ -196,8 +196,12 @@ def test_ws_client_receives_status_and_proxy_upsert_during_scan(
     for payload in statuses:
         assert set(payload.keys()) == {"state", "channel", "tested", "total", "next_scan_at"}
         assert payload["state"] in {"idle", "scanning", "testing", "revalidating", "backfilling"}
-        # T15 contract: next_scan_at is always null (T17 fills it in).
-        assert payload["next_scan_at"] is None
+        # T17: next_scan_at is now a real (never-null) future timestamp,
+        # seeded the instant the Scheduler is constructed (this fixture's
+        # rebuilt Scheduler never has run_periodic() invoked on it, so the
+        # value stays fixed at its construction-time estimate throughout
+        # this manual scan — still non-null, per the T17 contract).
+        assert isinstance(payload["next_scan_at"], int)
 
     assert upsert_payload is not None
     # GET-item shape, field-for-field (ARCH §4 WS table / T15 contract).

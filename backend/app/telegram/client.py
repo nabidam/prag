@@ -9,9 +9,13 @@ at `SESSION_PATH`, and auth status. T6 adds `list_dialogs` (channel/group
 seeding). T11 adds `iter_history` — the manual-scan catch-up read
 (`scheduler/loop.py` needs a "read a channel's history since a timestamp"
 capability and ARCH §2 puts all Telethon behind this service, so it lands
-here rather than in the scheduler). Live-forward (T17/T26) and
-`session_expired`/`flood_wait` WS events (T27) are later chunks — not
-built here.
+here rather than in the scheduler). T17 adds the live-forward wiring:
+`set_new_message_handler` lets the scheduler register a plain async
+callback `(chat_id, text) -> None`; this module owns only the Telethon
+`events.NewMessage` plumbing that invokes it (ARCH §2 boundary rule — this
+stays the ONLY module importing Telethon, and it must NOT import
+`scheduler`, so the wiring runs scheduler -> telegram, never the other
+way). `session_expired`/`flood_wait` WS events (T27) are still later.
 """
 
 from __future__ import annotations
@@ -19,13 +23,14 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal
 from urllib.parse import urlparse
 
-from telethon import TelegramClient
+from telethon import TelegramClient, events
 from telethon.errors import (
     AuthKeyError,
     AuthKeyUnregisteredError,
@@ -57,6 +62,11 @@ _FLOOD_SLEEP_THRESHOLD = 0
 _HISTORY_LIMIT = 500
 
 LoginStep = Literal["code", "password", "done"]
+
+# T17 live-forward: the scheduler registers one of these with
+# `TelegramService.set_new_message_handler`. Invoked with (chat_id, message
+# text) for every new text message on every dialog — see `_on_new_message`.
+NewMessageCallback = Callable[[int, str], Awaitable[None]]
 
 # URL schemes we accept in `TELEGRAM_PROXY` -> Telethon's `proxy_type` string.
 # Telethon's `_parse_proxy` maps these to `python_socks.ProxyType` (async
@@ -193,6 +203,10 @@ class TelegramService:
         # that completed login this process lifetime. Phone-prefill on a
         # relogin *after a restart* (when this is None again) is T27 scope.
         self._phone: str | None = None
+        # T17 live-forward: set by `set_new_message_handler`, invoked by
+        # `_on_new_message` once a client is connected. `None` until
+        # `main.py`'s lifespan registers the scheduler's callback.
+        self._new_message_handler: NewMessageCallback | None = None
 
     async def send_code(self, phone: str) -> LoginStep:
         """Trigger a real Telegram code send. Always the first login step.
@@ -337,6 +351,52 @@ class TelegramService:
                 raise FloodWait(retry_after=exc.seconds) from exc
             return texts
 
+    def set_new_message_handler(self, callback: NewMessageCallback) -> None:
+        """Register the scheduler's live-forward callback (T17, FR-3/18).
+
+        Called once from `main.py`'s lifespan with
+        `scheduler.handle_new_message` — this module never imports
+        `scheduler` itself (ARCH §2 boundary rule), it only stores and
+        later invokes a plain async callable, which is what keeps the
+        dependency edge scheduler -> telegram and never the reverse.
+        Storing it here (rather than registering the Telethon event
+        handler immediately) matches this class's lazy-connect principle:
+        the actual `client.add_event_handler` call happens inside
+        `_get_client()`, once, the first time a client is actually built.
+        """
+        self._new_message_handler = callback
+
+    async def _on_new_message(self, event: events.NewMessage.Event) -> None:
+        """Telethon's dispatch callback for every new message on every
+        dialog (T17 FR-3/18 live-forward). Registered with the broadest
+        possible filter — `events.NewMessage()`, no per-chat filter —
+        because Telethon has no cheap way to dynamically add/remove a chat
+        filter as channels get toggled enabled/disabled later (T6 `PATCH
+        /api/channels/{id}`); the registered callback (the scheduler) is
+        what decides whether `event.chat_id` is actually a known, enabled
+        channel — this module stays DB-free either way (ARCH §2). A
+        dynamic per-channel Telethon filter would be a possible future
+        refinement, not required by FR-3's "new configs are ingested
+        automatically" (ambiguity rule: simplest interpretation, noted
+        here per CONVENTIONS).
+
+        Non-text messages are skipped, mirroring `iter_history`. Any
+        error — including one raised from the registered callback itself
+        — is logged and swallowed here: an unhandled exception would
+        otherwise propagate into Telethon's own event-dispatch loop
+        (ARCH §7 "never swallow silently, but a live-forward failure must
+        never affect the rest of the running app").
+        """
+        if self._new_message_handler is None:
+            return
+        text = event.message.message
+        if not text:
+            return
+        try:
+            await self._new_message_handler(event.chat_id, text)
+        except Exception:
+            logger.exception("telegram.new_message_handler_failed chat_id=%s", event.chat_id)
+
     async def logout(self) -> None:
         """Log out server-side, drop the local client, delete the session.
 
@@ -376,6 +436,12 @@ class TelegramService:
                 proxy=proxy,
                 flood_sleep_threshold=_FLOOD_SLEEP_THRESHOLD,
             )
+            # T17 live-forward: register the broad new-message dispatch
+            # once, tied to this one client instance's lifetime (never
+            # re-registered on a later reconnect — `self._client` above is
+            # only ever (re)built once per process, this `if` branch only
+            # runs the first time).
+            self._client.add_event_handler(self._on_new_message, events.NewMessage())
         if not self._client.is_connected():
             await self._client.connect()
             self._secure_session_file()

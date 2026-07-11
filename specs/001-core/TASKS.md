@@ -387,6 +387,36 @@ T8 (pure parser) and the T9→T10 engine pair are independent and may be built i
 - **Not doing:** no session_expired/flood_wait banners (T27).
 
 ### T17 — Scheduler loop + revalidation + live-forward  *(chunk B2)*
+- **Status:** DONE (headless-verified: `Scheduler.next_scan_at` unit-tested to be a real future
+  timestamp seeded from `scan_interval_min` (default and custom) at construction time, and reflected
+  through `GET /api/scan/status`; `revalidate_working_set()` driven with the engine faked to return
+  `dead` — asserts the row flips `working`→`dead` in the DB (via the new `repo.mark_proxy_dead`) and
+  a `proxy_remove {id}` event is published, plus a "still working" pass that refreshes
+  latency/last_tested via `proxy_upsert` without dropping; `handle_new_message()` driven directly —
+  a config for an ENABLED channel is parsed→tested→upserted with `proxy_upsert` published, a
+  disabled/unknown channel is ignored before ever reaching the test engine, and an engine exception
+  is swallowed (never propagates). Full suite green (98 passed), ruff clean, mypy --strict clean. A
+  sanity script also exercised the REAL `main.py` lifespan wiring (not a test-rebuilt scheduler):
+  `app.state.periodic_task` is running-not-done, the live-forward callback is registered on the
+  telegram service, `GET /api/scan/status` returns a real `next_scan_at` immediately, and shutdown
+  cancels the task cleanly with no hang/error. DEFERRED to DEMO GATE 2 (T18): the live, real-time
+  walkthrough — countdown-to-zero triggering a real auto-scan, and a real dead-proxy row visibly
+  disappearing from the browser table via `proxy_remove`.
+  Two AUTHORIZED file-list deviations (predicted list didn't include them; both are hard-stop spec
+  requirements, not scope creep — see this task's ambiguity/deviation notes in `loop.py`/`main.py`):
+  1. `backend/app/pool/repo.py` — added `mark_proxy_dead(conn, identity, *, tested_at)`, the one
+     small SQL mutation revalidation needs (flips `working`→`dead`, returns the row `id` for
+     `proxy_remove`); all SQL stays in `repo.py` per ARCH §2.
+  2. `backend/app/main.py` — lifespan now starts `Scheduler.run_periodic()` as a tracked background
+     `asyncio.Task` (strong ref on `app.state.periodic_task`, cancelled cleanly in `finally`) and
+     registers `scheduler.handle_new_message` on the telegram service via
+     `set_new_message_handler` — both had to be started/wired somewhere, and lifespan is the only
+     place that already does this for the sibling `Scheduler`/`TelegramService` objects.
+  Also adjusted two pre-existing T12/T15 test assertions that pinned `next_scan_at is None` as their
+  contract (`test_scan_routes.py::test_scan_status_is_idle_before_any_scan`,
+  `test_ws_routes.py::test_ws_client_receives_status_and_proxy_upsert_during_scan`) to match the new
+  real (never-null) `next_scan_at` behavior — both explicitly called out as expected to change by
+  this task.)
 - **Objective:** The unattended scheduler: a periodic loop that catches up per channel then
   revalidates the working set (dropping failures), plus a Telethon live-forward handler that tests
   new messages as they arrive.

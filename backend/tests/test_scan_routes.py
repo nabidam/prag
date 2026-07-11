@@ -217,7 +217,13 @@ def test_scan_status_is_idle_before_any_scan(client: TestClient) -> None:
     assert body["tested"] == 0
     assert body["total"] == 0
     assert body["channel"] is None
-    assert body["next_scan_at"] is None
+    # T17: next_scan_at is now a real future timestamp on a freshly-started
+    # app — seeded from scan_interval_min (default 15min) the instant the
+    # Scheduler is constructed (see Scheduler.__init__), not left null
+    # (that was the T12 contract this test originally pinned down).
+    now = int(time.time())
+    assert body["next_scan_at"] is not None
+    assert now < body["next_scan_at"] <= now + 15 * 60
     assert body["flood_wait_until"] is None
 
 

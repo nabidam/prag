@@ -247,6 +247,41 @@ def upsert_working_proxies(conn: sqlite3.Connection, proxies: Sequence[ProxyUpse
     return sum(1 for p in proxies if p.identity not in existing)
 
 
+def mark_proxy_dead(conn: sqlite3.Connection, identity: str, *, tested_at: int) -> int | None:
+    """Flip a currently-`working` proxy to `dead` on revalidation failure
+    (T17 FR-19 second half, ARCH §2 "all SQL lives in repo.py" — this is
+    the one small mutation `scheduler/loop.py`'s revalidation phase needs
+    that `upsert_working_proxies`/`list_proxies` don't already cover;
+    authorized deviation from T17's predicted file list, see TASKS.md).
+
+    Only ever transitions FROM `working`: a row that's already `dead`,
+    still `untested`, or user-`blacklisted` is left untouched — idempotent
+    against being called twice for the same identity, and this never
+    resurrects/reclassifies a row the user has separately blacklisted.
+    `fail_count` increments as the same freshness bookkeeping
+    `last_tested` already tracks elsewhere in this module.
+
+    Returns the row's `id` (so the caller can publish `proxy_remove {id}`)
+    if a `working` row was actually flipped, else `None` (identity not
+    found, or found but not `working`) — a plain SELECT-then-UPDATE rather
+    than `UPDATE ... RETURNING` to stay compatible with any SQLite build,
+    not just ones new enough to support `RETURNING`.
+    """
+    row = conn.execute(
+        "SELECT id FROM proxies WHERE identity = ? AND status = 'working'", (identity,)
+    ).fetchone()
+    if row is None:
+        return None
+    proxy_id = int(row["id"])
+    conn.execute(
+        "UPDATE proxies SET status = 'dead', last_tested = ?, fail_count = fail_count + 1 "
+        "WHERE id = ?",
+        (tested_at, proxy_id),
+    )
+    conn.commit()
+    return proxy_id
+
+
 @dataclass(frozen=True)
 class ProxyRow:
     """One `proxies` row (ARCH §3 columns) — backs `GET /api/proxies` (T12).

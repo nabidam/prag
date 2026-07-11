@@ -19,12 +19,19 @@ to fire-and-forget scan tasks kicked by `POST /api/scan`. T15 adds the
 in-process `EventHub` (constructed once here, held on `app.state.events`,
 same pattern as `app.state.telegram`/`app.state.scheduler`), threads it
 into the `Scheduler` so scan progress/results get published, and mounts
-the `/ws` broadcast endpoint.
+the `/ws` broadcast endpoint. T17 adds the two remaining pieces of
+unattended operation (an authorized deviation from that task's predicted
+file list, see TASKS.md T17): the periodic scan loop is launched here as a
+tracked background `asyncio.Task` (strong ref on `app.state`, cancelled
+cleanly in this function's `finally`), and the scheduler's live-forward
+callback is registered on the telegram service so new Telegram messages
+get ingested without a manual scan.
 """
 
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
@@ -73,17 +80,29 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     # Constructing `Scheduler` never touches the network/DB either (same
     # lazy-construction principle as `TelegramService` above) — it just
     # holds the references it needs until `run_scan()` is actually called.
-    app.state.scheduler = Scheduler(
-        telegram_service, conn, xray_bin=settings.xray_bin, events=events
-    )
+    scheduler = Scheduler(telegram_service, conn, xray_bin=settings.xray_bin, events=events)
+    app.state.scheduler = scheduler
     # Strong-reference holder for `POST /api/scan`'s fire-and-forget
     # background task (`api/routes.py::_fire_and_forget`) — otherwise
     # asyncio may garbage-collect an in-flight task with no other referent.
     background_tasks: set[asyncio.Task[Any]] = set()
     app.state.background_tasks = background_tasks
+    # T17: start the unattended periodic loop as its own tracked background
+    # task (same strong-reference-holder reasoning as `background_tasks`
+    # above — held on `app.state` for the lifespan's own lifetime, not
+    # discarded into `background_tasks` since it's never meant to finish on
+    # its own). Register the scheduler's live-forward callback with the
+    # telegram service (ARCH §2: `telegram/client.py` never imports
+    # `scheduler`, so this is the one place that wires them together).
+    periodic_task = asyncio.create_task(scheduler.run_periodic())
+    app.state.periodic_task = periodic_task
+    telegram_service.set_new_message_handler(scheduler.handle_new_message)
     try:
         yield
     finally:
+        periodic_task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await periodic_task
         await telegram_service.close()
         await asyncio.to_thread(conn.close)
 
