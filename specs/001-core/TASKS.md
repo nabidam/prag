@@ -308,7 +308,8 @@ T8 (pure parser) and the T9→T10 engine pair are independent and may be built i
   **DESIGN.md** · ECg-2/3.
 - **Not doing:** no WS/live push (T16); no filters/sort/virtualize/row-actions (T21). Table read-only.
 
-### T14 — ▶ DEMO GATE 1: Kernel walking skeleton  *(PLAN DEMO GATE 1)*
+### T14 — DEMO GATE 1: Kernel walking skeleton  *(PLAN DEMO GATE 1)*
+- **Status:** GATE PASSED (human walkthrough 2026-07-11 — F1 steps 1–8 confirmed OK).
 - **Type:** Human walkthrough gate. Completion artifact = the human's walkthrough result
   (pass/fail notes; screenshots optional). A skip is recorded here as `GATE SKIPPED`, never deleted.
 - **Dependencies:** T13.
