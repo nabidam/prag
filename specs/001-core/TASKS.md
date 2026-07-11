@@ -358,6 +358,15 @@ T8 (pure parser) and the T9→T10 engine pair are independent and may be built i
 - **Not doing:** no `session_expired`/`flood_wait` events yet (T27); no client→server messages.
 
 ### T16 — StatusStrip live + ws client + live table + WS-lost banner  *(chunk B1, part 2)*
+- **Status:** DONE (headless-verified: `npm run build` green — `tsc -b --noEmit` + `vite build`,
+  and the built CSS confirmed the `--dur-wire`-driven sweep + `animate-pulse` utilities were
+  generated. WS→cache→component wiring (one socket opened once from AppShell via `useLiveUpdates()`,
+  `proxy_upsert`/`proxy_remove`/`status` writing straight into the exact `["proxies"]`/`["scan",
+  "status"]` TanStack keys, `useConnectionStatus()` read-only elsewhere, REST poll fallback wired in
+  Proxies.tsx via `polling: isScanActive || !wsConnected`) is code-complete and typechecked. The
+  LIVE VISUAL ACs — pulse dot + sweeping scan-wire while a real scan runs, rows streaming in live,
+  banner-on-kill + auto-reconnect against a real backend/browser — are deferred to DEMO GATE 2 (T18)
+  per the task spec.)
 - **Objective:** The live StatusStrip (DESIGN signature pulse/scan-wire), a reconnecting WS client,
   live table upserts, and REST fallback + banner on WS drop.
 - **Inputs:** UX S1 status strip + WS-lost state, DESIGN.md signature, EC-8, ARCH §4 WS.

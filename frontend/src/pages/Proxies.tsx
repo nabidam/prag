@@ -1,73 +1,26 @@
-// pages/Proxies.tsx — S1 (the working pool): a polled status line standing
-// in for the live StatusStrip until T16, the subscription bar, and a
-// read-only proxy table (UX.md S1 + F1 steps 6-8, ARCH §5). Toolbar/sort/
-// filter/virtualize/row-actions are T21 scope (UX.md's "full" table); this
-// task's table is deliberately minimal — the AC's exact column list
-// (status dot, protocol, address:port, remark, latency ms), not UX.md's
-// full column set (flag/speed/source-channel/last-tested/row-actions).
+// pages/Proxies.tsx — S1 (the working pool): the subscription bar and a
+// read-only proxy table (UX.md S1 + F1 steps 6-8, ARCH §5). The live status
+// line moved to the global `StatusStrip` (mounted once by AppShell, T16) —
+// this page no longer renders its own status line. The table now updates
+// live from WS `proxy_upsert`/`proxy_remove` cache writes (`lib/ws.ts`,
+// dispatched via AppShell's single connection) with the existing REST poll
+// kept as the drop fallback (UX.md S1 "Error — WebSocket lost": "table
+// stays usable (REST still works)"). Toolbar/sort/filter/virtualize/
+// row-actions are T21 scope (UX.md's "full" table); this task's table is
+// deliberately minimal — the AC's exact column list (status dot, protocol,
+// address:port, remark, latency ms), not UX.md's full column set
+// (flag/speed/source-channel/last-tested/row-actions).
 
 import { Link } from "react-router-dom";
 
 import SubscriptionBar from "@/components/SubscriptionBar";
-import {
-  ApiError,
-  useChannels,
-  useProxies,
-  useScanStatus,
-  useStartScan,
-  type Proxy,
-  type ScanStatus,
-} from "@/lib/api";
+import { ApiError, useChannels, useProxies, useScanStatus, useStartScan, type Proxy } from "@/lib/api";
+import { useConnectionStatus } from "@/lib/ws";
 
 const PRIMARY_BUTTON =
   "inline-flex h-touch items-center justify-center gap-2 rounded-md bg-accent px-4 text-label text-accent-foreground transition-colors duration-fast hover:bg-accent-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus-ring focus-visible:ring-offset-2 focus-visible:ring-offset-background active:scale-[0.98] disabled:cursor-not-allowed disabled:bg-surface-raised disabled:text-faint-foreground";
 const SECONDARY_BUTTON =
   "inline-flex h-touch items-center justify-center gap-2 rounded-md border border-border bg-transparent px-4 text-label text-foreground transition-colors duration-fast hover:bg-surface-overlay focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus-ring focus-visible:ring-offset-2 focus-visible:ring-offset-background active:scale-[0.98] disabled:cursor-not-allowed disabled:border-border disabled:text-faint-foreground disabled:hover:bg-transparent";
-
-/** UX.md S1 status-strip copy, adapted to plain text (the DESIGN §1 "live
- * wire" pulse/sweep signature is explicitly StatusStrip's job, T16 — this
- * polled stand-in is deliberately plain). `channel` is a numeric Telegram
- * peer id (ARCH §4); `channelTitle` resolves it via the already-fetched
- * channels list so the line reads "Scanning <title>…" like UX.md shows,
- * falling back to the id-less generic text if the title isn't known yet. */
-function statusLineText(status: ScanStatus, channelTitle: string | undefined): string {
-  switch (status.state) {
-    case "idle":
-      return "Idle";
-    case "scanning":
-      return channelTitle ? `Scanning ${channelTitle}…` : "Scanning…";
-    case "testing":
-      return `Testing ${status.tested}/${status.total}`;
-    case "revalidating":
-      return `Revalidating ${status.tested}/${status.total}`;
-    case "backfilling":
-      return `Backfilling ${status.tested}/${status.total}`;
-  }
-}
-
-function StatusLine(props: {
-  status: ScanStatus | undefined;
-  channelTitle: string | undefined;
-  workingCount: number | undefined;
-}) {
-  const isActive = props.status !== undefined && props.status.state !== "idle";
-  return (
-    <div
-      role="status"
-      aria-live="polite"
-      className="flex items-center gap-2 rounded-md border border-border bg-surface-raised px-4 py-2 text-label text-foreground"
-    >
-      <span
-        aria-hidden="true"
-        className={`h-2 w-2 shrink-0 rounded-full ${isActive ? "bg-accent" : "bg-neutral"}`}
-      />
-      <span>{props.status ? statusLineText(props.status, props.channelTitle) : "Loading status…"}</span>
-      {props.workingCount !== undefined && (
-        <span className="text-muted-foreground">· {props.workingCount} working</span>
-      )}
-    </div>
-  );
-}
 
 /** DESIGN.md §2 latency heat tiers (fast ≤150ms / mid ≤400ms / slow >400ms).
  * The full micro-heatbar underbar (DESIGN.md §1/§6) is T21's "full
@@ -165,12 +118,17 @@ export default function Proxies() {
   const channelsQuery = useChannels();
   const scanStatusQuery = useScanStatus();
   const startScan = useStartScan();
+  // Read-only WS connection flag (AppShell owns the one actual socket via
+  // useLiveUpdates() — this never opens a second one, CONVENTIONS.md).
+  const wsConnected = useConnectionStatus();
 
-  // Drives useProxies' poll (see lib/api.ts doc): while a scan is active
-  // the table refetches on the same cadence as the status line, so working
-  // rows appear as the scan completes without a manual refresh.
+  // Drives useProxies' poll (see lib/api.ts doc): while a scan is active OR
+  // the WS is down, the table refetches over REST so rows keep appearing
+  // without a manual refresh either way — once WS is back, `proxy_upsert`/
+  // `proxy_remove` frames (lib/ws.ts) keep this cache current without
+  // polling (ARCH §4 "On WS drop the frontend falls back to polling ...").
   const isScanActive = scanStatusQuery.data !== undefined && scanStatusQuery.data.state !== "idle";
-  const proxiesQuery = useProxies({ polling: isScanActive });
+  const proxiesQuery = useProxies({ polling: isScanActive || !wsConnected });
 
   const channels = channelsQuery.data;
   const enabledCount = channels?.filter((c) => c.enabled).length;
@@ -178,7 +136,6 @@ export default function Proxies() {
   // once the channels list has actually loaded (undefined = unknown yet,
   // so this branch simply doesn't fire until it resolves).
   const noChannelsEnabled = enabledCount !== undefined && enabledCount === 0;
-  const scanningChannelTitle = channels?.find((c) => c.id === scanStatusQuery.data?.channel)?.title;
 
   const proxies = proxiesQuery.data;
   const isInitialLoading = proxiesQuery.isPending;
@@ -191,12 +148,6 @@ export default function Proxies() {
   return (
     <div className="flex h-full flex-col gap-4 p-5">
       <h1 className="sr-only">Proxies</h1>
-
-      <StatusLine
-        status={scanStatusQuery.data}
-        channelTitle={scanningChannelTitle}
-        workingCount={proxies?.length}
-      />
 
       <SubscriptionBar />
 
