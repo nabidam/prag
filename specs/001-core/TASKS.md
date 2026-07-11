@@ -333,6 +333,12 @@ T8 (pure parser) and the T9→T10 engine pair are independent and may be built i
 ## Milestone B — Live push + scheduler (kernel completion)
 
 ### T15 — WebSocket endpoint + in-process events  *(chunk B1, part 1)*
+- **Status:** DONE (headless-verified: `EventHub` fan-out/best-effort-drop unit tested; `/ws`
+  driven with FastAPI `TestClient`'s websocket client against a real `Scheduler.run_scan()` through
+  the shared hub — AC-1 status+proxy_upsert frames with the GET-item shape, and AC-2 zero-client
+  scan completion + mid-scan disconnect not erroring the server/other clients, both demonstrated.
+  Live browser verification against a real running scan (StatusStrip wiring is T16) deferred to
+  DEMO GATE 2.)
 - **Objective:** A single server-push `/ws` endpoint fed by an in-process pub/sub queue that the
   scheduler/engine publish to; best-effort broadcast tolerant of zero/dropped clients.
 - **Inputs:** ARCH §4 (WS envelope), §2 (events/ws rows), §9 (one WS, server-push only).

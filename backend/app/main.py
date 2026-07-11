@@ -15,7 +15,11 @@ called here rather than inside `routes.py` alone). T6 adds the
 `app.state.telegram`) plus the `scan_router`/`sub_router` (scan trigger +
 status, proxies list, `/sub`, `/api/export`) and an `app.state.
 background_tasks` set that `api/routes.py` uses to hold strong references
-to fire-and-forget scan tasks kicked by `POST /api/scan`.
+to fire-and-forget scan tasks kicked by `POST /api/scan`. T15 adds the
+in-process `EventHub` (constructed once here, held on `app.state.events`,
+same pattern as `app.state.telegram`/`app.state.scheduler`), threads it
+into the `Scheduler` so scan progress/results get published, and mounts
+the `/ws` broadcast endpoint.
 """
 
 from __future__ import annotations
@@ -32,8 +36,10 @@ from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 
 from app import db
+from app.api.events import EventHub
 from app.api.routes import channels_router, register_exception_handlers, scan_router, sub_router
 from app.api.routes import router as auth_router
+from app.api.ws import router as ws_router
 from app.config import get_settings
 from app.scheduler.loop import Scheduler
 from app.telegram.client import TelegramService
@@ -58,10 +64,18 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     logger.info("database ready at %s", settings.db_path)
     telegram_service = TelegramService(settings)
     app.state.telegram = telegram_service
+    # One `EventHub` per process (ARCH §2 "own state" for the events row —
+    # a single instance, reachable via app state, never a module-level
+    # singleton), constructed before the `Scheduler` so it can be threaded
+    # in below.
+    events = EventHub()
+    app.state.events = events
     # Constructing `Scheduler` never touches the network/DB either (same
     # lazy-construction principle as `TelegramService` above) — it just
     # holds the references it needs until `run_scan()` is actually called.
-    app.state.scheduler = Scheduler(telegram_service, conn, xray_bin=settings.xray_bin)
+    app.state.scheduler = Scheduler(
+        telegram_service, conn, xray_bin=settings.xray_bin, events=events
+    )
     # Strong-reference holder for `POST /api/scan`'s fire-and-forget
     # background task (`api/routes.py::_fire_and_forget`) — otherwise
     # asyncio may garbage-collect an in-flight task with no other referent.
@@ -79,6 +93,7 @@ app.include_router(auth_router)
 app.include_router(channels_router)
 app.include_router(scan_router)
 app.include_router(sub_router)
+app.include_router(ws_router)
 register_exception_handlers(app)
 
 

@@ -14,6 +14,20 @@ ARCH §2 boundary rule.
 Not built here (later chunks): the periodic timer (T17), live-forward
 (T17/T26), revalidation of the already-working set (FR-19's second half),
 geo lookup, and backfill's user-chosen window (T26).
+
+T15 adds best-effort WS event publishing (ARCH §4 WS table, §6 dependency
+graph): `status` frames at scan phase transitions and one `proxy_upsert`
+per resolved working proxy, via an optional `EventHub` (`app.api.events`)
+threaded into the constructor. Importing `EventHub` here reads as crossing
+the "no scheduler -> api edge" boundary rule at first glance, but ARCH §6
+draws this exact edge explicitly ("scheduler/engine -> api/events.py
+(publish)", "events.py decouples producers... from the WS consumer") —
+that rule is about `api/routes.py`/`api/models.py` (the REST/business
+layer this module must never reach into, e.g. building a `ProxyResponse`),
+not `api/events.py` (a plain pub/sub primitive with no business logic).
+`events` defaults to `None` so every existing `Scheduler(...)` call site in
+`test_scheduler.py`/`test_scan_routes.py` keeps compiling unchanged; a
+`None` hub makes every publish a no-op.
 """
 
 from __future__ import annotations
@@ -22,10 +36,12 @@ import asyncio
 import logging
 import sqlite3
 import time
+from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 
+from app.api.events import EventHub
 from app.parser.extract import extract_configs
 from app.parser.models import ParsedConfig
 from app.pool import repo
@@ -33,6 +49,36 @@ from app.telegram.client import TelegramService
 from app.testing.engine import TestResult, test_configs
 
 logger = logging.getLogger(__name__)
+
+
+def _proxy_row_to_upsert_payload(row: repo.ProxyRow) -> dict[str, Any]:
+    """Build the WS `proxy_upsert` payload (ARCH §4: "one proxy row, same
+    shape as GET item") directly from a `repo.ProxyRow` rather than by
+    importing `api/models.py::ProxyResponse` (ARCH §2 boundary rule: no
+    `scheduler -> api/routes.py|api/models.py` edge). This intentionally
+    duplicates `api/routes.py::_to_proxy_response`'s field list/order — the
+    small duplication the task spec calls out as the accepted tradeoff for
+    keeping that boundary. `identity`/`first_channel`/`first_seen`/
+    `fail_count` (DB-internal columns on `ProxyRow`) are deliberately
+    excluded, matching the GET `/api/proxies` item shape exactly.
+    """
+    return {
+        "id": row.id,
+        "protocol": row.protocol,
+        "address": row.address,
+        "port": row.port,
+        "remark": row.remark,
+        "transport": row.transport,
+        "security": row.security,
+        "status": row.status,
+        "latency_ms": row.latency_ms,
+        "speed_kbps": row.speed_kbps,
+        "country_code": row.country_code,
+        "pinned": row.pinned,
+        "first_channel_title": row.first_channel_title,
+        "last_tested": row.last_tested,
+        "raw_uri": row.raw_uri,
+    }
 
 
 @dataclass(frozen=True)
@@ -66,10 +112,15 @@ class Scheduler:
         conn: sqlite3.Connection,
         *,
         xray_bin: Path,
+        events: EventHub | None = None,
     ) -> None:
         self._telegram = telegram
         self._conn = conn
         self._xray_bin = xray_bin
+        # T15: optional so every pre-T15 `Scheduler(...)` call site keeps
+        # compiling unchanged (see module docstring). `None` -> every
+        # `_publish` call below is a no-op.
+        self._events = events
         self._lock = asyncio.Lock()
         self._queued = False
         # T12 status-poll progress (ARCH §4 `GET /api/scan/status`): coarse,
@@ -129,6 +180,37 @@ class Scheduler:
         (T12 status poll `total` field); `0` before that point."""
         return self._total
 
+    def _publish(self, event_type: str, payload: Mapping[str, Any]) -> None:
+        """Best-effort publish to the event hub (T15). `EventHub.publish`
+        itself already never blocks/raises (`api/events.py`), but this is
+        the scan's own safety net per the task spec's "a publish failure
+        can never break a scan" requirement — any future bug in a payload
+        builder here must never abort an in-flight scan.
+        """
+        if self._events is None:
+            return
+        try:
+            self._events.publish(event_type, payload)
+        except Exception:
+            logger.exception("scheduler.publish_failed type=%s", event_type)
+
+    def _publish_status(self) -> None:
+        """Publish the current phase as a `status` WS frame (ARCH §4 WS
+        table). `next_scan_at` is always `None` here — the periodic timer
+        that fills it in is T17 scope (this task's contract explicitly
+        pins it to `null` at T15).
+        """
+        self._publish(
+            "status",
+            {
+                "state": self._state,
+                "channel": self._channel,
+                "tested": self._tested,
+                "total": self._total,
+                "next_scan_at": None,
+            },
+        )
+
     async def run_scan(self) -> ScanResult:
         """The manual-scan path (ARCH §2, FR-19/20).
 
@@ -174,6 +256,11 @@ class Scheduler:
         finally:
             self._state = "idle"
             self._channel = None
+            # T15: back-to-idle `status` frame at scan end (AC-1 "status
+            # frames ... with the GET-item shape" — this covers the
+            # "state" side; runs whether the scan body returned normally
+            # or raised, mirroring the lock-release guarantee above).
+            self._publish_status()
 
     async def _run_scan_body(self) -> ScanResult:
         """The actual scan body (ARCH §2, FR-19/20) — T11 logic, with T12
@@ -204,6 +291,10 @@ class Scheduler:
         per_channel_configs: dict[int, list[ParsedConfig]] = {}
         for channel in channels:
             self._channel = channel.id
+            # T15: `status` frame entering/advancing through the scanning
+            # phase, with the channel currently being read (ARCH §4
+            # `channel?` field).
+            self._publish_status()
             try:
                 messages = await self._telegram.iter_history(channel.id, channel.last_scanned)
             except Exception:
@@ -244,6 +335,9 @@ class Scheduler:
         self._state = "testing"
         self._total = len(unique_configs)
         self._tested = 0
+        # T15: `status` frame entering the testing phase (`total` now
+        # known, `tested=0`).
+        self._publish_status()
         results: list[TestResult] = []
         if unique_configs:
             results = await test_configs(
@@ -255,6 +349,11 @@ class Scheduler:
                 probe_url=probe_url,
             )
         self._tested = len(results)
+        # T15: `status` frame after the whole bounded-concurrency batch
+        # resolves (`tested == total` — this engine batch isn't
+        # per-config incremental, see the T12 status-poll note in
+        # `__init__`, so this is the one point progress actually jumps).
+        self._publish_status()
 
         # Only `working` results are persisted (T11 "not doing: no
         # revalidation" — `dead` configs are simply not stored at this
@@ -286,6 +385,22 @@ class Scheduler:
             inserted = await asyncio.to_thread(
                 repo.upsert_working_proxies, self._conn, working_upserts
             )
+            # T15: one `proxy_upsert` WS frame per resolved (working)
+            # proxy this scan (AC-1). Simplest interpretation that stays
+            # inside this task's file scope (engine.py is explicitly not
+            # modified here, so there's no per-config streaming callback
+            # threaded through the bounded-concurrency gather): re-read
+            # the now-persisted working rows and publish only the ones
+            # THIS scan's batch touched (matched by identity) — the
+            # working table can already hold untouched rows from earlier
+            # scans that must not be re-broadcast.
+            touched_identities = {u.identity for u in working_upserts}
+            working_rows = await asyncio.to_thread(
+                repo.list_proxies, self._conn, status="working"
+            )
+            for row in working_rows:
+                if row.identity in touched_identities:
+                    self._publish("proxy_upsert", _proxy_row_to_upsert_payload(row))
 
         for channel_id, parsed in per_channel_configs.items():
             await asyncio.to_thread(
