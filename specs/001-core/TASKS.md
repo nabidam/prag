@@ -439,6 +439,7 @@ T8 (pure parser) and the T9→T10 engine pair are independent and may be built i
 - **Not doing:** no backfill (T26); no speed test.
 
 ### T18 — ▶ DEMO GATE 2: Kernel persistence & live  *(PLAN DEMO GATE 2)*
+- **Status:** GATE PASSED (human walkthrough 2026-07-11).
 - **Type:** Human walkthrough gate. Completion artifact = walkthrough result. Skip = `GATE SKIPPED`.
 - **Dependencies:** T17.
 - **Journey to walk:**
