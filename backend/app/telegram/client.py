@@ -22,7 +22,8 @@ import os
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
+from urllib.parse import urlparse
 
 from telethon import TelegramClient
 from telethon.errors import (
@@ -56,6 +57,45 @@ _FLOOD_SLEEP_THRESHOLD = 0
 _HISTORY_LIMIT = 500
 
 LoginStep = Literal["code", "password", "done"]
+
+# URL schemes we accept in `TELEGRAM_PROXY` -> Telethon's `proxy_type` string.
+# Telethon's `_parse_proxy` maps these to `python_socks.ProxyType` (async
+# path), so `python-socks[asyncio]` must be installed for a proxy to work.
+_PROXY_SCHEMES = {"socks5": "socks5", "socks4": "socks4", "http": "http"}
+
+
+def _parse_proxy(url: str | None) -> dict[str, Any] | None:
+    """Turn a `socks5://[user:pass@]host:port` URL into the proxy dict
+    Telethon's `TelegramClient(proxy=...)` expects, or `None` for no proxy.
+
+    Raises `ValueError` on a malformed URL / unsupported scheme so a bad
+    `TELEGRAM_PROXY` fails loudly at first-connect rather than silently
+    connecting to Telegram direct (which would defeat the point of setting it).
+    """
+    if not url:
+        return None
+    parsed = urlparse(url)
+    scheme = _PROXY_SCHEMES.get(parsed.scheme.lower())
+    if scheme is None:
+        raise ValueError(
+            f"TELEGRAM_PROXY scheme {parsed.scheme!r} unsupported "
+            f"(use one of: {', '.join(sorted(_PROXY_SCHEMES))})"
+        )
+    if not parsed.hostname or not parsed.port:
+        raise ValueError("TELEGRAM_PROXY must include a host and port, e.g. socks5://host:1080")
+    proxy: dict[str, Any] = {
+        "proxy_type": scheme,
+        "addr": parsed.hostname,
+        "port": parsed.port,
+        # rdns=True: resolve DNS through the proxy, not locally — so a host
+        # that can't reach Telegram's DNS/IPs directly still works.
+        "rdns": True,
+    }
+    if parsed.username:
+        proxy["username"] = parsed.username
+    if parsed.password:
+        proxy["password"] = parsed.password
+    return proxy
 
 
 @dataclass(frozen=True)
@@ -324,11 +364,16 @@ class TelegramService:
         """Lazily construct + connect the one owned client."""
         if self._client is None:
             api_id, api_hash = self._require_credentials()
+            proxy = _parse_proxy(self._settings.telegram_proxy)
+            if proxy is not None:
+                # Log host:port only — never the username/password (NFR-2).
+                logger.info("telegram.proxy_enabled addr=%s:%s", proxy["addr"], proxy["port"])
             self._session_path.parent.mkdir(parents=True, exist_ok=True)
             self._client = TelegramClient(
                 str(self._session_path),
                 api_id,
                 api_hash,
+                proxy=proxy,
                 flood_sleep_threshold=_FLOOD_SLEEP_THRESHOLD,
             )
         if not self._client.is_connected():

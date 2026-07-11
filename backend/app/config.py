@@ -37,6 +37,10 @@ class Settings:
     geolite_db: Path
     telegram_api_id: str | None
     telegram_api_hash: str | None
+    # Optional proxy for the Telethon MTProto connection (ARCH §8). A URL:
+    # `socks5://[user:pass@]host:port` (also `socks4://` / `http://`). Empty
+    # or unset -> connect to Telegram directly.
+    telegram_proxy: str | None
 
 
 @lru_cache(maxsize=1)
@@ -58,4 +62,7 @@ def get_settings() -> Settings:
         geolite_db=Path(os.environ.get("GEOLITE_DB", "./assets/GeoLite2-Country.mmdb")),
         telegram_api_id=os.environ.get("TELEGRAM_API_ID"),
         telegram_api_hash=os.environ.get("TELEGRAM_API_HASH"),
+        # `or None`: an empty `TELEGRAM_PROXY=` in `.env` reads as "no proxy",
+        # not as a URL to parse.
+        telegram_proxy=os.environ.get("TELEGRAM_PROXY") or None,
     )

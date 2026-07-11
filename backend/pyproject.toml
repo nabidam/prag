@@ -8,6 +8,10 @@ dependencies = [
     "uvicorn[standard]>=0.32",
     "pydantic>=2.9",
     "telethon>=1.36",
+    # Telethon's async connection routes SOCKS/HTTP proxies through
+    # python-socks (see telegram/client.py `_parse_proxy` + TELEGRAM_PROXY,
+    # ARCH §8). The `[asyncio]` extra is the backend Telethon imports.
+    "python-socks[asyncio]>=2.4",
     "python-dotenv>=1.0",
     "httpx[socks]>=0.27",
 ]

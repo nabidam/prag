@@ -25,6 +25,7 @@ def _settings(tmp_path: Path) -> Settings:
         geolite_db=tmp_path / "geo.mmdb",
         telegram_api_id="123456",
         telegram_api_hash="deadbeef",
+        telegram_proxy=None,
     )
 
 
