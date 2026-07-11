@@ -5,19 +5,16 @@
 // status filters, pinned-only, visible columns) and passes both the value
 // and its setter down, same split ChannelTable.tsx/RowActions.tsx use.
 //
-// Status options stop at Untested (no "Blacklisted") — the Blacklisted
-// filter view and the blacklist action itself are T23 scope (TASKS.md T21
-// "Not doing: blacklist action (T23)"; T23's own file list literally
-// "modifies Toolbar.tsx (status filter includes Blacklisted)", so this
-// component's status list is deliberately incomplete until then, not a
-// bug.
+// Status options include Blacklisted (T23, FR-27/28): selecting it is how
+// a user reviews/restores blacklisted proxies (UX.md F4 step 4), since the
+// default working view never shows them (DESIGN.md "deliberately buried").
 
 import { useEffect, useRef, useState } from "react";
 
 import type { Proxy } from "@/lib/api";
 import { TOGGLEABLE_COLUMNS, type ToggleableColumn } from "./ProxyTable";
 
-export type StatusFilter = "working" | "dead" | "untested";
+export type StatusFilter = "working" | "dead" | "untested" | "blacklisted";
 export type ProtocolFilter = Proxy["protocol"] | "all";
 
 interface ToolbarProps {
@@ -48,6 +45,7 @@ const STATUS_OPTIONS: { value: StatusFilter; label: string }[] = [
   { value: "working", label: "Working" },
   { value: "dead", label: "Dead" },
   { value: "untested", label: "Untested" },
+  { value: "blacklisted", label: "Blacklisted" },
 ];
 
 const SELECT_CLASS =

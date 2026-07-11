@@ -447,7 +447,7 @@ def test_get_proxies_sort_and_dir_order_with_pinned_floated_to_top(client: TestC
     slow_id = conn.execute(
         "SELECT id FROM proxies WHERE identity = 'id-slow'"
     ).fetchone()["id"]
-    assert repo.set_proxy_pinned(conn, slow_id, True) == "working"
+    assert repo.patch_proxy(conn, slow_id, pinned=True) == (True, "working")
 
     asc = client.get("/api/proxies", params={"sort": "latency_ms", "dir": "asc"}).json()
     # Pinned (id-slow, 50ms) floats to top despite asc sort putting it last
@@ -488,6 +488,56 @@ def test_patch_proxy_unknown_id_returns_404(client: TestClient) -> None:
 
     assert response.status_code == 404
     assert response.json()["error"]["code"] == "not_found"
+
+
+# --- PATCH /api/proxies/{id} status (T23, FR-27/28, AC-V4 remainder) --------
+
+
+def test_patch_proxy_status_blacklisted_removes_row_from_default_working_view(
+    client: TestClient,
+) -> None:
+    _seed_working_proxy(client, identity="id-flaky", raw_uri="vless://a#A", latency_ms=10)
+    conn = client.app.state.db  # type: ignore[union-attr]
+    proxy_id = conn.execute("SELECT id FROM proxies WHERE identity = 'id-flaky'").fetchone()["id"]
+
+    response = client.patch(f"/api/proxies/{proxy_id}", json={"status": "blacklisted"})
+
+    assert response.status_code == 200
+    assert response.json() == {"id": proxy_id, "pinned": False, "status": "blacklisted"}
+    assert client.get("/api/proxies").json() == []
+
+
+def test_patch_proxy_status_untested_from_blacklisted_filter_returns_to_rotation(
+    client: TestClient,
+) -> None:
+    _seed_working_proxy(client, identity="id-flaky", raw_uri="vless://a#A", latency_ms=10)
+    conn = client.app.state.db  # type: ignore[union-attr]
+    proxy_id = conn.execute("SELECT id FROM proxies WHERE identity = 'id-flaky'").fetchone()["id"]
+    client.patch(f"/api/proxies/{proxy_id}", json={"status": "blacklisted"})
+
+    blacklisted = client.get("/api/proxies", params={"status": "blacklisted"}).json()
+    assert [row["id"] for row in blacklisted] == [proxy_id]
+
+    response = client.patch(f"/api/proxies/{proxy_id}", json={"status": "untested"})
+
+    assert response.status_code == 200
+    assert response.json() == {"id": proxy_id, "pinned": False, "status": "untested"}
+    assert client.get("/api/proxies", params={"status": "blacklisted"}).json() == []
+    assert client.get("/api/proxies", params={"status": "untested"}).json()[0]["id"] == proxy_id
+
+
+@pytest.mark.parametrize("bad_status", ["working", "dead", "not-a-status"])
+def test_patch_proxy_status_other_than_blacklisted_or_untested_returns_400(
+    client: TestClient, bad_status: str
+) -> None:
+    _seed_working_proxy(client, identity="id-flaky", raw_uri="vless://a#A", latency_ms=10)
+    conn = client.app.state.db  # type: ignore[union-attr]
+    proxy_id = conn.execute("SELECT id FROM proxies WHERE identity = 'id-flaky'").fetchone()["id"]
+
+    response = client.patch(f"/api/proxies/{proxy_id}", json={"status": bad_status})
+
+    assert response.status_code == 400
+    assert response.json()["error"]["code"] == "invalid_status"
 
 
 # --- GET /sub ----------------------------------------------------------------

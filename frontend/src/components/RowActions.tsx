@@ -1,13 +1,15 @@
 // components/RowActions.tsx — S1 proxy row's hover-revealed actions (UX.md
 // S1 "Row hover reveals actions: copy URI, QR (-> M1), pin toggle,
 // blacklist" + F2/F4; ARCH §5 "RowActions -> Copy, QRModal (M1), Pin
-// (PATCH), Blacklist (PATCH + toast)"). T21 ships Copy/QR/Pin only —
-// Blacklist is T23 (TASKS.md T21 "Not doing: blacklist action (T23)"),
-// which adds a fourth icon button to this same file later.
+// (PATCH), Blacklist (PATCH + toast)"). Fourth icon button (T23): a single
+// blacklist/restore toggle, same shape the Pin button already uses —
+// blacklisted rows (only ever rendered here via the Blacklisted status
+// filter, UX.md F4 step 4) show a "restore" glyph instead.
 //
 // Presentational: no fetch/mutation call lives here (CONVENTIONS.md "no
-// fetch in components") — `pages/Proxies.tsx` owns the toast, the pin
-// mutation and the QR-modal-open state, and passes callbacks down.
+// fetch in components") — `pages/Proxies.tsx` owns the toast, the pin/
+// blacklist mutations and the QR-modal-open state, and passes callbacks
+// down.
 
 import type { Proxy } from "@/lib/api";
 
@@ -16,11 +18,14 @@ interface RowActionsProps {
   onCopy: (proxy: Proxy) => void;
   onQr: (proxy: Proxy) => void;
   onPin: (proxy: Proxy) => void;
+  onBlacklistToggle: (proxy: Proxy) => void;
   /** True while this row's `PATCH {pinned}` is in flight (DESIGN.md §5
    * icon-button precedent: disabled + no pointer while its own request is
    * outstanding, same shape `ChannelTable.tsx`'s checkbox "saving" state
    * uses for the toggle mutation). */
   pinning: boolean;
+  /** Same shape as `pinning`, for this row's `PATCH {status}` (T23). */
+  blacklisting: boolean;
 }
 
 /** DESIGN.md §5 "Icon button (row actions): hidden until row hover/focus;
@@ -36,6 +41,16 @@ const ICON_BUTTON =
   "inline-flex h-touch w-touch shrink-0 items-center justify-center rounded-sm text-muted-foreground opacity-0 transition-colors duration-fast group-hover:opacity-100 group-focus-within:opacity-100 hover:bg-surface-overlay hover:text-foreground focus-visible:opacity-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus-ring focus-visible:ring-offset-2 focus-visible:ring-offset-surface disabled:cursor-not-allowed disabled:opacity-50";
 
 const PIN_ACTIVE = "text-accent opacity-100";
+
+/** Blacklist is a destructive/reversible-elsewhere action (FR-28: no
+ * confirm modal, no undo) — a `hover:text-danger` tint on the glyph itself
+ * is the only affordance a user gets that this one behaves differently
+ * from Copy/QR/Pin. Applied on top of `ICON_BUTTON`, so it stays hidden
+ * until row hover/focus like every other row action — only the hover
+ * *color* differs, not the reveal behavior. The restore direction (row
+ * already blacklisted) isn't destructive, so it keeps `ICON_BUTTON`'s
+ * plain hover treatment. */
+const BLACKLIST_HOVER = "hover:text-danger";
 
 function CopyIcon() {
   return (
@@ -72,8 +87,39 @@ function PinIcon() {
   );
 }
 
+/** ⊘ — "blacklist this row" (UX.md F4 step 3 names the glyph literally). */
+function BlacklistIcon() {
+  return (
+    <svg aria-hidden="true" viewBox="0 0 16 16" className="h-4 w-4">
+      <circle cx="8" cy="8" r="6" fill="none" stroke="currentColor" strokeWidth="1.4" />
+      <path d="M3.9 3.9l8.2 8.2" stroke="currentColor" strokeWidth="1.4" />
+    </svg>
+  );
+}
+
+/** ↺ — "restore this row to testing rotation" (UX.md F4 step 4), shown in
+ * place of the ⊘ glyph once a row is already blacklisted. */
+function RestoreIcon() {
+  return (
+    <svg aria-hidden="true" viewBox="0 0 16 16" className="h-4 w-4">
+      <path
+        d="M3 8a5 5 0 1 1 1.6 3.7"
+        fill="none"
+        stroke="currentColor"
+        strokeWidth="1.4"
+        strokeLinecap="round"
+      />
+      <path d="M3 4.5V8h3.5" fill="none" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" strokeLinejoin="round" />
+    </svg>
+  );
+}
+
 export default function RowActions(props: RowActionsProps) {
   const { proxy } = props;
+  const isBlacklisted = proxy.status === "blacklisted";
+  const label = isBlacklisted
+    ? `Restore ${proxy.remark ?? proxy.address} to testing rotation`
+    : `Blacklist ${proxy.remark ?? proxy.address}`;
   return (
     <div className="flex items-center justify-end gap-1">
       <button
@@ -102,6 +148,16 @@ export default function RowActions(props: RowActionsProps) {
         onClick={() => props.onPin(proxy)}
       >
         <PinIcon />
+      </button>
+      <button
+        type="button"
+        className={`${ICON_BUTTON} ${!isBlacklisted ? BLACKLIST_HOVER : ""}`}
+        aria-label={label}
+        disabled={props.blacklisting}
+        aria-busy={props.blacklisting}
+        onClick={() => props.onBlacklistToggle(proxy)}
+      >
+        {isBlacklisted ? <RestoreIcon /> : <BlacklistIcon />}
       </button>
     </div>
   );

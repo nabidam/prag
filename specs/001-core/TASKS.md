@@ -546,6 +546,21 @@ T8 (pure parser) and the T9→T10 engine pair are independent and may be built i
 - **Not doing:** nothing server-side.
 
 ### T23 — Blacklist + status views  *(chunk C3)*
+- **Status:** DONE (backend suite 120 passed, up from 115 — 5 new tests: blacklist removes row
+  from default working view, un-blacklist from the Blacklisted filter returns it to rotation,
+  `working`/`dead`/garbage `status` values all 400 `invalid_status`; `tsc -b --noEmit && vite
+  build` clean. Frontend row action/toolbar wiring not browser-verified — no per-task visual
+  check requested and CONVENTIONS.md defers frontend verification to the demo gate (GATE 3,
+  T29), same as T22's default. Out-of-list files touched beyond the predicted four, all load-
+  bearing for the stated AC, each justified in-file: `backend/app/api/models.py`
+  (`ProxyPatchRequest`/`ProxyPatchResponse` — the Pydantic shapes `routes.py`'s PATCH handler
+  validates against and returns, ARCH §4's full `{pinned?, status?}` body wasn't accepted until
+  now); `frontend/src/lib/api.ts` (new `useSetProxyStatus` mutation — CONVENTIONS.md "no fetch in
+  components" means the PATCH call can't live in `RowActions.tsx`); `frontend/src/components/
+  ProxyTable.tsx` and `frontend/src/pages/Proxies.tsx` (prop-threading + the mutation/toast, same
+  owns-the-mutation split `usePinProxy` already established for Pin). `repo.set_proxy_pinned` was
+  folded into a single `repo.patch_proxy(pinned?, status?)` (one round trip covers either field or
+  both) — the one pre-existing direct caller in `test_scan_routes.py` updated to match.)
 - **Objective:** Blacklist/un-blacklist via `PATCH /api/proxies/{id} {status}`, removing the row
   from the working view instantly with a toast, and restoring from the Blacklisted filter.
 - **Inputs:** ARCH §4 (PATCH status semantics), FR-27/28, AC-V4 remainder, DESIGN `--dur-toast`.

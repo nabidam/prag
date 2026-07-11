@@ -429,20 +429,34 @@ def list_proxies(
     ]
 
 
-def set_proxy_pinned(conn: sqlite3.Connection, proxy_id: int, pinned: bool) -> ProxyStatus | None:
-    """Set `proxies.pinned` by id — backs the `pinned` half of `PATCH
-    /api/proxies/{id}` (T20; `status` blacklist semantics are T23 scope per
-    TASKS.md's "Not doing"). SELECT-first, not `UPDATE ... RETURNING` — same
-    SQLite-build-compatibility reasoning `mark_proxy_dead` documents above.
+def patch_proxy(
+    conn: sqlite3.Connection,
+    proxy_id: int,
+    *,
+    pinned: bool | None = None,
+    status: ProxyStatus | None = None,
+) -> tuple[bool, ProxyStatus] | None:
+    """Set `proxies.pinned` and/or `proxies.status` by id — backs `PATCH
+    /api/proxies/{id}` (ARCH §4; T20 shipped `pinned`, T23 adds `status`
+    blacklist/un-blacklist). One SELECT-first, not `UPDATE ... RETURNING` —
+    same SQLite-build-compatibility reasoning `mark_proxy_dead` documents
+    above — then a single UPDATE covering whichever field(s) the caller
+    passed; whichever field isn't being patched keeps its current value
+    rather than a second query, since the route always needs both back for
+    ARCH §4's `{id, pinned, status}` response shape regardless of which
+    field the request body actually set.
 
-    Returns the row's current `status` (so the route can echo ARCH §4's
-    `{id, pinned, status}` response without a second query) if a row with
-    that id exists, else `None` (404 mapping in the route).
+    Returns `(pinned, status)` after the patch if a row with that id
+    exists, else `None` (404 mapping in the route).
     """
-    row = conn.execute("SELECT status FROM proxies WHERE id = ?", (proxy_id,)).fetchone()
+    row = conn.execute("SELECT pinned, status FROM proxies WHERE id = ?", (proxy_id,)).fetchone()
     if row is None:
         return None
-    conn.execute("UPDATE proxies SET pinned = ? WHERE id = ?", (int(pinned), proxy_id))
+    new_pinned = pinned if pinned is not None else bool(row["pinned"])
+    new_status: ProxyStatus = status if status is not None else row["status"]
+    conn.execute(
+        "UPDATE proxies SET pinned = ?, status = ? WHERE id = ?",
+        (int(new_pinned), new_status, proxy_id),
+    )
     conn.commit()
-    status: ProxyStatus = row["status"]
-    return status
+    return new_pinned, new_status

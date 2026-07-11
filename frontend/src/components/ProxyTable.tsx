@@ -52,7 +52,9 @@ interface ProxyTableProps {
   onCopy: (proxy: Proxy) => void;
   onQr: (proxy: Proxy) => void;
   onPin: (proxy: Proxy) => void;
+  onBlacklistToggle: (proxy: Proxy) => void;
   pinningIds: ReadonlySet<number>;
+  blacklistingIds: ReadonlySet<number>;
 }
 
 const DEFAULT_ROW_H = 36;
@@ -142,7 +144,9 @@ interface RowProps {
   onCopy: (proxy: Proxy) => void;
   onQr: (proxy: Proxy) => void;
   onPin: (proxy: Proxy) => void;
+  onBlacklistToggle: (proxy: Proxy) => void;
   pinning: boolean;
+  blacklisting: boolean;
 }
 
 function ProxyRow(props: RowProps) {
@@ -202,7 +206,9 @@ function ProxyRow(props: RowProps) {
           onCopy={props.onCopy}
           onQr={props.onQr}
           onPin={props.onPin}
+          onBlacklistToggle={props.onBlacklistToggle}
           pinning={props.pinning}
+          blacklisting={props.blacklisting}
         />
       </td>
     </tr>
@@ -341,7 +347,9 @@ export default function ProxyTable(props: ProxyTableProps) {
               onCopy={props.onCopy}
               onQr={props.onQr}
               onPin={props.onPin}
+              onBlacklistToggle={props.onBlacklistToggle}
               pinning={props.pinningIds.has(proxy.id)}
+              blacklisting={props.blacklistingIds.has(proxy.id)}
             />
           ))}
           {bottomSpacer > 0 && (

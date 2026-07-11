@@ -332,8 +332,8 @@ export function useProxies(options?: {
   });
 }
 
-/** `PATCH /api/proxies/{id} {pinned}` response (ARCH §4 T20 slice: `status`
- * is always echoed back unchanged — blacklist mutation is T23). */
+/** `PATCH /api/proxies/{id}` response (ARCH §4): `{id, pinned, status}` —
+ * always both fields, whichever one the request patched. */
 export interface ProxyPatchResult {
   id: number;
   pinned: boolean;
@@ -343,9 +343,10 @@ export interface ProxyPatchResult {
 /** PATCH /api/proxies/{id} {pinned} — RowActions' Pin toggle (UX.md S1 row
  * actions / F4 step 2: "floats to the top and survives a re-sort").
  * Optimistic against the default (live, `status="working"`) cache entry —
- * the only one RowActions ever renders rows from at T21, since the
- * non-default status queries above are a T23-scope concern (Blacklisted
- * filter). Mirrors `useToggleChannel`'s optimistic-update/rollback shape.
+ * the only one RowActions ever renders rows from, since the non-default
+ * status queries above are the Blacklisted-filter concern `useSetProxyStatus`
+ * below handles. Mirrors `useToggleChannel`'s optimistic-update/rollback
+ * shape.
  */
 export function usePinProxy(): UseMutationResult<
   ProxyPatchResult,
@@ -366,6 +367,49 @@ export function usePinProxy(): UseMutationResult<
       queryClient.setQueryData<Proxy[]>(PROXIES_KEY, (rows) =>
         rows?.map((row) => (row.id === id ? { ...row, pinned } : row)),
       );
+      return { previous };
+    },
+    onError: (_err, _vars, context) => {
+      if (context?.previous) {
+        queryClient.setQueryData(PROXIES_KEY, context.previous);
+      }
+    },
+    onSettled: () => {
+      void queryClient.invalidateQueries({ queryKey: PROXIES_KEY });
+    },
+  });
+}
+
+/** PATCH /api/proxies/{id} {status} — RowActions' Blacklist toggle (UX.md
+ * S1 row actions / F4 steps 3-4, FR-27/28, AC-V4 remainder). Blacklisting
+ * optimistically removes the row from the default (`status="working"`)
+ * cache entry immediately — "no confirm modal, no undo" (FR-28) means the
+ * UI can't wait on the round trip. Un-blacklisting (from the Blacklisted
+ * filter view) skips that optimistic step: that view isn't reading off
+ * `PROXIES_KEY` (the default-status cache entry), so there's nothing to
+ * remove from ahead of the request — `onSettled`'s invalidate is enough
+ * to move the row back into the default view once it refetches. Mirrors
+ * `usePinProxy`'s optimistic-update/rollback shape.
+ */
+export function useSetProxyStatus(): UseMutationResult<
+  ProxyPatchResult,
+  ApiError,
+  { id: number; status: "blacklisted" | "untested" },
+  { previous?: Proxy[] }
+> {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: ({ id, status }) =>
+      apiFetch<ProxyPatchResult>(`/api/proxies/${id}`, {
+        method: "PATCH",
+        body: JSON.stringify({ status }),
+      }),
+    onMutate: async ({ id, status }) => {
+      await queryClient.cancelQueries({ queryKey: PROXIES_KEY });
+      const previous = queryClient.getQueryData<Proxy[]>(PROXIES_KEY);
+      if (status === "blacklisted") {
+        queryClient.setQueryData<Proxy[]>(PROXIES_KEY, (rows) => rows?.filter((row) => row.id !== id));
+      }
       return { previous };
     },
     onError: (_err, _vars, context) => {

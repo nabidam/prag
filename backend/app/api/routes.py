@@ -70,7 +70,15 @@ sub_router = APIRouter(tags=["subscription"])
 # codes ARCH §4 documents for the Telegram-side rejection of the same field
 # (e.g. a malformed phone and a Telegram-rejected phone both read as
 # `invalid_phone` to the client) — one error code per field, not two.
-_FIELD_TO_CODE = {"phone": "invalid_phone", "code": "invalid_code", "password": "wrong_password"}
+# `status` (T23) has no Telegram-side counterpart but the same one-code-
+# per-field shape fits: `PATCH /api/proxies/{id}` rejecting an
+# out-of-`Literal` status is ARCH §4's `400 invalid_status`.
+_FIELD_TO_CODE = {
+    "phone": "invalid_phone",
+    "code": "invalid_code",
+    "password": "wrong_password",
+    "status": "invalid_status",
+}
 
 
 def _telegram(request: Request) -> TelegramService:
@@ -238,10 +246,10 @@ async def patch_channel(
 # GET /api/proxies, GET /sub, GET /api/export — NOT `POST /api/backfill`
 # (ARCH §4 lists it in the same "Scans" table, but the scheduler's backfill
 # path doesn't exist yet; `scheduler/loop.py`'s own module docstring names
-# it T26 scope), which stays a separate later task. T20 adds the
+# it T26 scope), which stays a separate later task. T20 added the
 # `status/protocol/country/search/sort/dir` query params on `GET
-# /api/proxies` and `PATCH /api/proxies/{id}` (pin only — blacklist status
-# semantics are T23, TASKS.md T20 "Not doing").
+# /api/proxies` and the `pinned` half of `PATCH /api/proxies/{id}`; T23
+# completes it with the `status` half (blacklist/un-blacklist).
 
 
 def _scheduler(request: Request) -> Scheduler:
@@ -380,15 +388,21 @@ async def get_proxies(
 async def patch_proxy(
     proxy_id: int, body: ProxyPatchRequest, request: Request
 ) -> ProxyPatchResponse:
-    """`PATCH /api/proxies/{id}` (ARCH §4) — T20 slice: `pinned` only.
-    Blacklist `status` mutation is T23 (TASKS.md T20 "Not doing"); `status`
-    is still echoed in the response per the ARCH §4 shape, unchanged.
+    """`PATCH /api/proxies/{id}` (ARCH §4) — `pinned` and/or `status`, both
+    optional. `status` is Pydantic-restricted to `"blacklisted"|"untested"`
+    (`ProxyPatchRequest`), so anything else 400s as `invalid_status` before
+    this body even runs (ARCH §4). Blacklisting removes the row from the
+    default `status=working` `GET /api/proxies` view immediately (F4
+    step 3); un-blacklisting (`status:"untested"`) returns it to testing
+    rotation (F4 step 4). One `repo.patch_proxy` round trip covers either
+    field alone or both together.
     """
     conn = _db(request)
-    status = repo.set_proxy_pinned(conn, proxy_id, body.pinned)
-    if status is None:
+    result = repo.patch_proxy(conn, proxy_id, pinned=body.pinned, status=body.status)
+    if result is None:
         raise ProxyNotFound(proxy_id)
-    return ProxyPatchResponse(id=proxy_id, pinned=body.pinned, status=status)
+    pinned, status = result
+    return ProxyPatchResponse(id=proxy_id, pinned=pinned, status=status)
 
 
 @scan_router.get("/export")

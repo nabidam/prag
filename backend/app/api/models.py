@@ -168,20 +168,22 @@ class ProxyResponse(BaseModel):
 
 
 class ProxyPatchRequest(BaseModel):
-    """`PATCH /api/proxies/{id}` body (ARCH §4). ARCH's full contract is
-    `{pinned?: bool, status?: "blacklisted"|"untested"}`, but T20's explicit
-    "Not doing" defers blacklist `status` semantics to T23 — this request
-    model only accepts the `pinned` half T20 implements.
+    """`PATCH /api/proxies/{id}` body (ARCH §4): `{pinned?: bool, status?:
+    "blacklisted"|"untested"}`, both optional. `status` is a `Literal` (not
+    the full `ProxyStatus`) so any other value — including the two ARCH
+    never lists as PATCH-able, `"working"`/`"dead"` — fails Pydantic
+    validation and maps to `400 invalid_status` via `routes.py`'s
+    `_FIELD_TO_CODE`.
     """
 
-    pinned: bool
+    pinned: bool | None = None
+    status: Literal["blacklisted", "untested"] | None = None
 
 
 class ProxyPatchResponse(BaseModel):
     """`PATCH /api/proxies/{id}` response shape (ARCH §4): `{id, pinned,
-    status}`. `status` is always echoed back (unchanged at T20, since this
-    task never writes it) so the shape matches ARCH §4 exactly ahead of T23
-    adding real status mutation.
+    status}` — always both fields, whichever of the two the request patched
+    (ARCH §4 shape; T23 completes the `status` half T20 deferred).
     """
 
     id: int

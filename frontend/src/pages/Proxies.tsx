@@ -1,9 +1,10 @@
 // pages/Proxies.tsx — S1 (the working pool): subscription bar, toolbar and
-// the full interactive proxy table (UX.md S1 + F2/F4, ARCH §5). T21 turns
-// T13's minimal read-only table into the "full S1 table experience"
-// (TASKS.md T21 objective): search/filter/sort/pinned-only/columns via
-// Toolbar, a virtualized ProxyTable, and hover row actions (copy/QR/pin)
-// via RowActions + QRModal.
+// the full interactive proxy table (UX.md S1 + F2/F4, ARCH §5). T21 turned
+// T13's minimal read-only table into the "full S1 table experience":
+// search/filter/sort/pinned-only/columns via Toolbar, a virtualized
+// ProxyTable, and hover row actions (copy/QR/pin) via RowActions + QRModal.
+// T23 adds the fourth row action: blacklist/restore (FR-27/28, AC-V4
+// remainder) via `useSetProxyStatus`, plus the Blacklisted status filter.
 //
 // Search/protocol/country/pinned-only/sort stay entirely client-side over
 // whatever `useProxies()` already returned — that keeps the query cache
@@ -23,6 +24,7 @@ import Toolbar, { type ProtocolFilter, type StatusFilter } from "@/components/To
 import {
   ApiError,
   usePinProxy,
+  useSetProxyStatus,
   useChannels,
   useProxies,
   useScanStatus,
@@ -111,6 +113,7 @@ export default function Proxies() {
   const scanStatusQuery = useScanStatus();
   const startScan = useStartScan();
   const pinProxy = usePinProxy();
+  const setProxyStatus = useSetProxyStatus();
   const wsConnected = useConnectionStatus();
   const { message, show } = useToast();
 
@@ -129,6 +132,7 @@ export default function Proxies() {
   const [sortDir, setSortDir] = useState<SortDir>("asc");
   const [qrProxy, setQrProxy] = useState<Proxy | null>(null);
   const [pinningIds, setPinningIds] = useState<Set<number>>(new Set());
+  const [blacklistingIds, setBlacklistingIds] = useState<Set<number>>(new Set());
 
   const isScanActive = scanStatusQuery.data !== undefined && scanStatusQuery.data.state !== "idle";
   const proxiesQuery = useProxies({ polling: isScanActive || !wsConnected, status });
@@ -223,6 +227,31 @@ export default function Proxies() {
     );
   }
 
+  /** UX.md F4 steps 3-4: blacklisting a row removes it from the working
+   * view immediately with a toast confirmation (FR-28: no confirm modal,
+   * no undo); un-blacklisting from the Blacklisted filter view returns it
+   * to testing rotation silently — AC-V4 only specs the toast for the
+   * blacklist direction. */
+  function handleBlacklistToggle(proxy: Proxy) {
+    const nextStatus = proxy.status === "blacklisted" ? "untested" : "blacklisted";
+    setBlacklistingIds((prev) => new Set(prev).add(proxy.id));
+    setProxyStatus.mutate(
+      { id: proxy.id, status: nextStatus },
+      {
+        onSuccess: () => {
+          if (nextStatus === "blacklisted") show("Blacklisted");
+        },
+        onSettled: () => {
+          setBlacklistingIds((prev) => {
+            const next = new Set(prev);
+            next.delete(proxy.id);
+            return next;
+          });
+        },
+      },
+    );
+  }
+
   return (
     <div className="flex h-full min-h-0 flex-col gap-4 p-5">
       <h1 className="sr-only">Proxies</h1>
@@ -303,7 +332,9 @@ export default function Proxies() {
           onCopy={(proxy) => void handleCopy(proxy)}
           onQr={setQrProxy}
           onPin={handlePin}
+          onBlacklistToggle={handleBlacklistToggle}
           pinningIds={pinningIds}
+          blacklistingIds={blacklistingIds}
         />
       )}
 
