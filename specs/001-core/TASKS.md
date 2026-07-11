@@ -529,6 +529,10 @@ T8 (pure parser) and the T9→T10 engine pair are independent and may be built i
 - **Not doing:** blacklist action (T23); channel-table controls (T22).
 
 ### T22 — S2 channel table search + sortable headers  *(chunk C2, part 3 — frontend)*
+- **Status:** DONE (headless-verified via Playwright against the built app + the seeded 494-row
+  dev DB: search narrows the list matching title/@username, title/last-scanned/configs-found
+  headers sort asc/desc with `aria-sort` toggling, never-scanned rows sort last regardless of
+  direction — no console errors; `tsc -b --noEmit && vite build` clean).
 - **Objective:** Client-side search and sortable headers on the Channels table.
 - **Inputs:** UX S2 (search + sort by title/last-scanned/configs-found).
 - **Outputs:** filterable/sortable S2 table.

@@ -2,12 +2,37 @@
 // scanned). Header actions, the channel table, and every state UX.md S2
 // defines (loading/seeding, no-dialogs ECg-4, error). Scan now is wired
 // here (T13, POST /api/scan via lib/api.ts's useStartScan); Backfill stays
-// disabled until T26 per TASKS.md T7/T13 "Not doing".
+// disabled until T26 per TASKS.md T7/T13 "Not doing". T22 adds the S2
+// toolbar's client-side search (title/@username) and column sort — same
+// split as Proxies.tsx/ProxyTable.tsx: this page owns filter/sort state and
+// the derived array, ChannelTable.tsx stays presentational.
 
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 
-import ChannelTable from "@/components/ChannelTable";
-import { ApiError, useChannels, useRefreshChannels, useStartScan, useToggleChannel } from "@/lib/api";
+import ChannelTable, { type SortColumn, type SortDir } from "@/components/ChannelTable";
+import { ApiError, type Channel, useChannels, useRefreshChannels, useStartScan, useToggleChannel } from "@/lib/api";
+
+/** `null`s (never-scanned channels) always sort last regardless of
+ * direction — same convention ProxyTable.tsx/Proxies.tsx use for "—" cells:
+ * least useful, not smallest. */
+function compareValues(a: string | number | null, b: string | number | null): number {
+  if (a === null && b === null) return 0;
+  if (a === null) return 1;
+  if (b === null) return -1;
+  if (typeof a === "number" && typeof b === "number") return a - b;
+  return String(a).localeCompare(String(b));
+}
+
+function sortValue(channel: Channel, column: SortColumn): string | number | null {
+  switch (column) {
+    case "title":
+      return channel.title;
+    case "last_scanned":
+      return channel.last_scanned;
+    case "configs_found":
+      return channel.configs_found;
+  }
+}
 
 // DESIGN.md §5 button states, reused across the three header actions —
 // duplicated (not imported) from LoginSteps.tsx's equivalent constants since
@@ -37,6 +62,9 @@ export default function Channels() {
   const toggleChannel = useToggleChannel();
   const startScan = useStartScan();
   const [savingIds, setSavingIds] = useState<Set<number>>(new Set());
+  const [search, setSearch] = useState("");
+  const [sortColumn, setSortColumn] = useState<SortColumn | null>(null);
+  const [sortDir, setSortDir] = useState<SortDir>("asc");
   const [floodWaitSeconds, setFloodWaitSeconds] = useState<number | undefined>(undefined);
   const countdown = useCountdown(floodWaitSeconds);
   const isFloodWaiting = floodWaitSeconds !== undefined && countdown > 0;
@@ -81,6 +109,15 @@ export default function Channels() {
     });
   }
 
+  function handleSort(column: SortColumn) {
+    if (column === sortColumn) {
+      setSortDir((dir) => (dir === "asc" ? "desc" : "asc"));
+    } else {
+      setSortColumn(column);
+      setSortDir("asc");
+    }
+  }
+
   function handleToggle(id: number, enabled: boolean) {
     setSavingIds((prev) => new Set(prev).add(id));
     toggleChannel.mutate(
@@ -106,6 +143,29 @@ export default function Channels() {
   // doc in lib/api.ts).
   const isInitialLoading = channelsQuery.isPending;
   const isEmpty = channels !== undefined && channels.length === 0;
+
+  // AC: "search box narrows the channel list (matches title/@username)".
+  const filtered = useMemo(() => {
+    if (!channels) return [];
+    const query = search.trim().toLowerCase();
+    if (!query) return channels;
+    return channels.filter((c) => {
+      const haystack = `${c.title} ${c.username ?? ""}`.toLowerCase();
+      return haystack.includes(query);
+    });
+  }, [channels, search]);
+
+  const sorted = useMemo(() => {
+    if (sortColumn === null) return filtered;
+    const rows = [...filtered];
+    rows.sort((a, b) => {
+      const cmp = compareValues(sortValue(a, sortColumn), sortValue(b, sortColumn));
+      return sortDir === "asc" ? cmp : -cmp;
+    });
+    return rows;
+  }, [filtered, sortColumn, sortDir]);
+
+  const noSearchMatches = channels !== undefined && channels.length > 0 && sorted.length === 0;
 
   return (
     <div className="flex h-full flex-col gap-5 p-5">
@@ -161,6 +221,19 @@ export default function Channels() {
         </div>
       )}
 
+      {!isInitialLoading && channels !== undefined && channels.length > 0 && (
+        <div className="flex flex-wrap items-center gap-2 rounded-md border border-border bg-surface-raised px-4 py-3">
+          <input
+            type="search"
+            value={search}
+            onChange={(e) => setSearch(e.target.value)}
+            placeholder="Search title, @username…"
+            aria-label="Search channels"
+            className="h-touch min-w-0 flex-1 rounded-md border border-border bg-surface px-3 text-body text-foreground placeholder:text-faint-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus-ring focus-visible:ring-offset-2 focus-visible:ring-offset-surface-raised"
+          />
+        </div>
+      )}
+
       {isInitialLoading && (
         <div
           role="status"
@@ -193,8 +266,21 @@ export default function Channels() {
         </div>
       )}
 
-      {!isInitialLoading && channels !== undefined && channels.length > 0 && (
-        <ChannelTable channels={channels} onToggle={handleToggle} savingIds={savingIds} />
+      {!isInitialLoading && noSearchMatches && (
+        <div role="status" className="flex flex-1 flex-col items-center justify-center text-center">
+          <p className="text-body text-muted-foreground">No channels match &quot;{search.trim()}&quot;.</p>
+        </div>
+      )}
+
+      {!isInitialLoading && channels !== undefined && sorted.length > 0 && (
+        <ChannelTable
+          channels={sorted}
+          onToggle={handleToggle}
+          savingIds={savingIds}
+          sortColumn={sortColumn}
+          sortDir={sortDir}
+          onSort={handleSort}
+        />
       )}
     </div>
   );

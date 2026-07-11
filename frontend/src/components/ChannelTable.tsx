@@ -1,11 +1,22 @@
 // components/ChannelTable.tsx — S2's channel table (UX.md S2 wireframe +
 // "Channel table" bullet; DESIGN.md §5 "Checkbox (channel toggle S2)" + §6
-// density rules). Presentational only: it receives already-fetched rows and
-// a toggle callback from pages/Channels.tsx — no fetch/query hook lives here
-// (CONVENTIONS.md: "no fetch in components", server state stays in
-// lib/api.ts). Search/sort headers are T22's job (TASKS.md T7 "Not doing").
+// density rules). Presentational only: it receives already-filtered/sorted
+// rows and a toggle callback from pages/Channels.tsx (which owns that logic,
+// same split ProxyTable.tsx/Proxies.tsx use) — no fetch/query hook lives
+// here (CONVENTIONS.md: "no fetch in components", server state stays in
+// lib/api.ts). Sort headers (T22, TASKS.md T22 AC: "clicking the title,
+// last-scanned, and configs-found headers sorts by each") follow the exact
+// HeaderCell shape ProxyTable.tsx already established — duplicated locally
+// rather than imported since this task's file scope is
+// Channels.tsx/ChannelTable.tsx only.
 
 import type { Channel } from "@/lib/api";
+
+/** Columns this table can sort by (TASKS.md T22 AC — title, last-scanned,
+ * configs-found only; type/members stay unsortable, UX.md S2 doesn't call
+ * for it). */
+export type SortColumn = "title" | "last_scanned" | "configs_found";
+export type SortDir = "asc" | "desc";
 
 interface ChannelTableProps {
   channels: Channel[];
@@ -14,6 +25,13 @@ interface ChannelTableProps {
    * muted-foreground pulse; the checkbox itself already reflects the
    * optimistic value, this is just the in-flight affordance). */
   savingIds: ReadonlySet<number>;
+  /** `null` = no sort applied yet (API/insertion order) — TASKS.md T22
+   * doesn't specify a default-sorted column, so the table renders unsorted
+   * until the user clicks a header (ambiguity rule: internal/presentational
+   * choice, simplest interpretation). */
+  sortColumn: SortColumn | null;
+  sortDir: SortDir;
+  onSort: (column: SortColumn) => void;
 }
 
 const numberFormatter = new Intl.NumberFormat("en-US");
@@ -39,6 +57,41 @@ function formatLastScanned(epochSeconds: number | null): string {
 
 function typeLabel(type: Channel["type"]): string {
   return type === "channel" ? "Channel" : "Group";
+}
+
+interface HeaderCellProps {
+  label: string;
+  column: SortColumn;
+  sortColumn: SortColumn | null;
+  sortDir: SortDir;
+  onSort: (column: SortColumn) => void;
+  align?: "left" | "right";
+}
+
+/** Same sortable-header shape as ProxyTable.tsx's `HeaderCell` (arrow +
+ * aria-sort), reimplemented here rather than shared (file scope). */
+function HeaderCell(props: HeaderCellProps) {
+  const isActive = props.sortColumn === props.column;
+  const align = props.align ?? "left";
+  return (
+    <th scope="col" className={`px-2 py-1 font-medium ${align === "right" ? "text-right" : "text-left"}`}>
+      <button
+        type="button"
+        onClick={() => props.onSort(props.column)}
+        aria-sort={isActive ? (props.sortDir === "asc" ? "ascending" : "descending") : "none"}
+        className={`inline-flex items-center gap-1 rounded-sm transition-colors duration-fast hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus-ring focus-visible:ring-offset-2 focus-visible:ring-offset-surface-raised ${
+          isActive ? "text-foreground" : "text-muted-foreground"
+        } ${align === "right" ? "flex-row-reverse" : ""}`}
+      >
+        {props.label}
+        {isActive && (
+          <span aria-hidden="true" className="text-caption">
+            {props.sortDir === "asc" ? "▲" : "▼"}
+          </span>
+        )}
+      </button>
+    </th>
+  );
 }
 
 function ChannelToggle(props: {
@@ -97,21 +150,34 @@ export default function ChannelTable(props: ChannelTableProps) {
             <th scope="col" className="w-touch px-2 py-1 font-medium">
               <span className="sr-only">Enabled</span>
             </th>
-            <th scope="col" className="px-2 py-1 font-medium">
-              Title / @username
-            </th>
+            <HeaderCell
+              label="Title / @username"
+              column="title"
+              sortColumn={props.sortColumn}
+              sortDir={props.sortDir}
+              onSort={props.onSort}
+            />
             <th scope="col" className="px-2 py-1 font-medium">
               Type
             </th>
             <th scope="col" className="px-2 py-1 text-right font-medium">
               Members
             </th>
-            <th scope="col" className="px-2 py-1 font-medium">
-              Last scan
-            </th>
-            <th scope="col" className="px-2 py-1 text-right font-medium">
-              Configs found
-            </th>
+            <HeaderCell
+              label="Last scan"
+              column="last_scanned"
+              sortColumn={props.sortColumn}
+              sortDir={props.sortDir}
+              onSort={props.onSort}
+            />
+            <HeaderCell
+              label="Configs found"
+              column="configs_found"
+              sortColumn={props.sortColumn}
+              sortDir={props.sortDir}
+              onSort={props.onSort}
+              align="right"
+            />
           </tr>
         </thead>
         <tbody>
