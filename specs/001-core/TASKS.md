@@ -581,6 +581,17 @@ T8 (pure parser) and the T9→T10 engine pair are independent and may be built i
 - **Not doing:** nothing new server-side beyond PATCH semantics.
 
 ### T24 — Settings backend + validation + stage-c speed test  *(chunk C4, part 1)*
+- **Status:** DONE — `19a4db8`. Verification evidence: `pytest -q` (backend) 139
+  passed incl. new `test_settings_routes.py` (GET returns the 6 seeded
+  defaults; PUT persists valid values and a fresh GET reflects them; each
+  VR-3..7 out-of-range field 400s with its own error code and leaves prior
+  values unchanged, driven through the real FastAPI app + a real sqlite DB
+  via `TestClient`, not mocks) and new stage-c tests in `test_scheduler.py`
+  (`Scheduler.run_scan()` with `speedtest_top_n=2` calls `speed_test_configs`
+  exactly once with exactly the 2 lowest-latency working identities, the
+  other 2 persist `speed_kbps=None`; `speedtest_top_n=0` never calls
+  `speed_test_configs` at all, all `speed_kbps` null). `ruff check`/`ruff
+  format` clean on touched files, `mypy app/` clean (23 files).
 - **Objective:** The settings GET/PUT contract with VR-3..9 validation, and engine stage-c speed
   testing the top-N lowest-latency working proxies.
 - **Inputs:** ARCH §4 (settings), §8 (runtime tier), FR-17/31, VR-3..9, EC-9, AC-V1/V6.
