@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import re
 from typing import Literal
+from urllib.parse import urlparse
 
 from pydantic import BaseModel, field_validator
 
@@ -178,6 +179,73 @@ class ProxyPatchRequest(BaseModel):
 
     pinned: bool | None = None
     status: Literal["blacklisted", "untested"] | None = None
+
+
+class SettingsResponse(BaseModel):
+    """`GET`/`PUT /api/settings` response shape (ARCH §4: "the 6 knobs")."""
+
+    scan_interval_min: int
+    test_workers: int
+    connect_timeout_s: int
+    probe_timeout_s: int
+    probe_url: str
+    speedtest_top_n: int
+
+
+class SettingsRequest(BaseModel):
+    """`PUT /api/settings` body (ARCH §4) — the full settings object, VR-3..7
+    enforced field-by-field. VR-9 (Save blocked while any field invalid) is
+    the S3 form's own concern (T25); this model is what makes an
+    out-of-range field 400 rather than silently persisting (EC-9).
+    """
+
+    scan_interval_min: int
+    test_workers: int
+    connect_timeout_s: int
+    probe_timeout_s: int
+    probe_url: str
+    speedtest_top_n: int
+
+    @field_validator("scan_interval_min")
+    @classmethod
+    def _validate_scan_interval_min(cls, value: int) -> int:
+        # VR-3: integer >= 1 minute.
+        if value < 1:
+            raise ValueError("must be >= 1 minute")
+        return value
+
+    @field_validator("test_workers")
+    @classmethod
+    def _validate_test_workers(cls, value: int) -> int:
+        # VR-4: integer 1-100.
+        if not (1 <= value <= 100):
+            raise ValueError("must be between 1 and 100")
+        return value
+
+    @field_validator("connect_timeout_s", "probe_timeout_s")
+    @classmethod
+    def _validate_timeouts(cls, value: int) -> int:
+        # VR-5: integer >= 1 second.
+        if value < 1:
+            raise ValueError("must be >= 1 second")
+        return value
+
+    @field_validator("probe_url")
+    @classmethod
+    def _validate_probe_url(cls, value: str) -> str:
+        # VR-6: valid absolute http(s) URL.
+        parsed = urlparse(value)
+        if parsed.scheme not in ("http", "https") or not parsed.netloc:
+            raise ValueError("must be a valid absolute http(s) URL")
+        return value
+
+    @field_validator("speedtest_top_n")
+    @classmethod
+    def _validate_speedtest_top_n(cls, value: int) -> int:
+        # VR-7: integer >= 0 (0 disables speed test).
+        if value < 0:
+            raise ValueError("must be >= 0")
+        return value
 
 
 class ProxyPatchResponse(BaseModel):

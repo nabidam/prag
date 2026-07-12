@@ -45,6 +45,8 @@ from app.api.models import (
     ProxyResponse,
     ScanStartResponse,
     ScanStatusResponse,
+    SettingsRequest,
+    SettingsResponse,
 )
 from app.pool import repo
 from app.scheduler.loop import Scheduler
@@ -78,6 +80,17 @@ _FIELD_TO_CODE = {
     "code": "invalid_code",
     "password": "wrong_password",
     "status": "invalid_status",
+    # T24 (VR-3..7): each settings field gets its own code, same
+    # one-code-per-field shape as the entries above; the `RequestValidation
+    # Error` handler below still reports `{field}: {msg}` in `message`
+    # regardless, so this only sharpens `error.code` for settings fields
+    # rather than falling back to the generic "invalid_request".
+    "scan_interval_min": "invalid_scan_interval_min",
+    "test_workers": "invalid_test_workers",
+    "connect_timeout_s": "invalid_connect_timeout_s",
+    "probe_timeout_s": "invalid_probe_timeout_s",
+    "probe_url": "invalid_probe_url",
+    "speedtest_top_n": "invalid_speedtest_top_n",
 }
 
 
@@ -417,6 +430,54 @@ async def export_proxies(request: Request, format: Literal["txt"] = "txt") -> Pl
     rows = repo.list_proxies(conn)
     body = "\n".join(row.raw_uri for row in rows)
     return PlainTextResponse(body, media_type="text/plain")
+
+
+def _to_settings_response(values: dict[str, str]) -> SettingsResponse:
+    return SettingsResponse(
+        scan_interval_min=int(values["scan_interval_min"]),
+        test_workers=int(values["test_workers"]),
+        connect_timeout_s=int(values["connect_timeout_s"]),
+        probe_timeout_s=int(values["probe_timeout_s"]),
+        probe_url=values["probe_url"],
+        speedtest_top_n=int(values["speedtest_top_n"]),
+    )
+
+
+@scan_router.get("/settings")
+async def get_settings_endpoint(request: Request) -> SettingsResponse:
+    """`GET /api/settings` (ARCH §4) — the 6 S3 tunables, typed on read
+    from the `settings` KV table (ARCH §9 "typed on read, not a one-row
+    wide table").
+    """
+    conn = _db(request)
+    values = await asyncio.to_thread(repo.get_all_settings, conn)
+    return _to_settings_response(values)
+
+
+@scan_router.put("/settings")
+async def put_settings(body: SettingsRequest, request: Request) -> SettingsResponse:
+    """`PUT /api/settings` (ARCH §4, FR-31) — `body` is already VR-3..7
+    validated by Pydantic before this ever runs (a validation failure never
+    reaches here at all — `RequestValidationError` maps it to `400 {field,
+    message}` via the handler below), so this is a straight persist-then-
+    reread. Applied from the next scan cycle (AC-V6) — `scheduler/loop.py`
+    re-reads settings fresh at the start of every cycle, never mid-cycle.
+    """
+    conn = _db(request)
+    await asyncio.to_thread(
+        repo.set_settings,
+        conn,
+        {
+            "scan_interval_min": str(body.scan_interval_min),
+            "test_workers": str(body.test_workers),
+            "connect_timeout_s": str(body.connect_timeout_s),
+            "probe_timeout_s": str(body.probe_timeout_s),
+            "probe_url": body.probe_url,
+            "speedtest_top_n": str(body.speedtest_top_n),
+        },
+    )
+    values = await asyncio.to_thread(repo.get_all_settings, conn)
+    return _to_settings_response(values)
 
 
 @sub_router.get("/sub")

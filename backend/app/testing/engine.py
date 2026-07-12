@@ -16,6 +16,23 @@ Two stages per config (FR-13/14/15/16):
   (non-2xx, connect/read failure) => `dead` (EC-7: connects locally,
   won't actually route).
 
+T24 adds an optional third stage, stage-c (FR-17), exposed as the
+separate `speed_test_configs` entry point below rather than folded into
+`test_configs`: the caller (scheduler) only ever invokes it on the
+already-narrowed top-N lowest-latency batch from a `test_configs` run
+that just completed, so it deliberately takes plain `ParsedConfig`s (not
+`TestResult`s) and re-spawns xray per config rather than trying to keep
+stage-a/b's socks proxy alive across the two calls. Stage-c re-uses
+`probe_url` (the only download target this app is configured with, ARCH
+§4/§8 settings) rather than a separate speed-test URL — simplest
+interpretation consistent with VR-6/FR-31 only ever exposing one probe
+URL knob. It measures wall-clock time to download `probe_url`'s full
+response body through the local socks proxy and converts bytes/sec to
+kbps; any failure (spawn, timeout, HTTP error) yields `speed_kbps=None`
+for that config rather than affecting its already-decided `working`
+status — stage-c is purely additive metadata (ARCH §7: a stage-c miss is
+not treated like a stage-a/b failure).
+
 Isolation (ARCH §7, NFR-7): the whole per-config test (both stages) runs
 under one `asyncio.wait_for` deadline in ADDITION to `run_xray`'s own
 internal readiness timeout — this is the engine's own guard so a hang
@@ -45,6 +62,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import socket
+import time
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -261,3 +279,107 @@ async def _probe_via_socks(socks_port: int, probe_url: str, timeout_s: float) ->
         return 200 <= response.status_code < 300
     except httpx.HTTPError:
         return False
+
+
+# --- stage-c: optional speed test (T24, FR-17) --------------------------
+
+
+@dataclass(frozen=True)
+class SpeedResult:
+    """The outcome of stage-c speed-testing one already-`working` config
+    (T24). `speed_kbps` is `None` on any stage-c failure (spawn, timeout,
+    HTTP error) — that never demotes the config's `working` status, which
+    was already decided by stage-a/b before this ever runs.
+    """
+
+    identity: str
+    speed_kbps: int | None
+
+
+async def speed_test_configs(
+    configs: Sequence[ParsedConfig],
+    *,
+    xray_bin: Path,
+    test_workers: int,
+    connect_timeout_s: float,
+    probe_timeout_s: float,
+    probe_url: str,
+) -> list[SpeedResult]:
+    """Stage-c (FR-17, VR-7): speed-test a batch of configs (the caller has
+    already narrowed this to the top-N lowest-latency `working` configs
+    from a `test_configs` run). Bounded by `test_workers`, same as stage-a/
+    b, so a large top-N never exceeds the configured concurrency (NFR-7).
+    """
+    semaphore = asyncio.Semaphore(test_workers)
+
+    async def _bounded(cfg: ParsedConfig) -> SpeedResult:
+        async with semaphore:
+            return await _speed_test_one_config_safe(
+                cfg,
+                xray_bin=xray_bin,
+                connect_timeout_s=connect_timeout_s,
+                probe_timeout_s=probe_timeout_s,
+                probe_url=probe_url,
+            )
+
+    return list(await asyncio.gather(*(_bounded(cfg) for cfg in configs)))
+
+
+async def _speed_test_one_config_safe(
+    cfg: ParsedConfig,
+    *,
+    xray_bin: Path,
+    connect_timeout_s: float,
+    probe_timeout_s: float,
+    probe_url: str,
+) -> SpeedResult:
+    """Run one config's stage-c under the same total-budget deadline
+    stage-a/b uses, converting every expected-and-unexpected failure into
+    `speed_kbps=None` (ARCH §7 "never swallow silently" — logged at this
+    boundary, but a stage-c miss must never blow up the batch or the scan).
+    """
+    total_timeout_s = connect_timeout_s + probe_timeout_s
+    try:
+        async with run_xray(cfg, xray_bin, ready_timeout_s=connect_timeout_s) as runner:
+            speed_kbps = await asyncio.wait_for(
+                _measure_speed_via_socks(runner.port, probe_url, probe_timeout_s),
+                timeout=total_timeout_s,
+            )
+    except XraySpawnError as exc:
+        logger.info(
+            "engine.speed_test_failed identity=%s reason=spawn_failed error=%s", cfg.identity, exc
+        )
+        return SpeedResult(identity=cfg.identity, speed_kbps=None)
+    except TimeoutError:
+        logger.warning(
+            "engine.speed_test_failed identity=%s reason=timeout budget_s=%.1f",
+            cfg.identity,
+            total_timeout_s,
+        )
+        return SpeedResult(identity=cfg.identity, speed_kbps=None)
+    except httpx.HTTPError as exc:
+        logger.info(
+            "engine.speed_test_failed identity=%s reason=http_error error=%s", cfg.identity, exc
+        )
+        return SpeedResult(identity=cfg.identity, speed_kbps=None)
+    except Exception:
+        logger.exception("engine.speed_test_failed identity=%s reason=unexpected", cfg.identity)
+        return SpeedResult(identity=cfg.identity, speed_kbps=None)
+    return SpeedResult(identity=cfg.identity, speed_kbps=speed_kbps)
+
+
+async def _measure_speed_via_socks(socks_port: int, probe_url: str, timeout_s: float) -> int:
+    """Download `probe_url`'s full response body through the local socks5
+    proxy on `socks_port`, timing the whole request, and convert to kbps
+    (kilobits/sec = bytes * 8 / 1000 / elapsed_seconds). Raises
+    `httpx.HTTPError` on a non-2xx/connect/read failure — caller maps that
+    to `speed_kbps=None` like every other stage-c failure mode.
+    """
+    proxy_url = f"socks5://127.0.0.1:{socks_port}"
+    async with httpx.AsyncClient(proxy=proxy_url, timeout=timeout_s) as client:
+        start = time.monotonic()
+        response = await client.get(probe_url)
+        response.raise_for_status()
+        elapsed_s = max(time.monotonic() - start, 1e-6)
+    total_bytes = len(response.content)
+    return int((total_bytes * 8 / 1000) / elapsed_s)

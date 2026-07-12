@@ -30,6 +30,7 @@ import pytest
 from app.pool import repo
 from app.scheduler import loop as scheduler_loop
 from app.scheduler.loop import Scheduler
+from app.testing.engine import SpeedResult as EngineSpeedResult
 from app.testing.engine import TestResult as EngineTestResult
 
 
@@ -554,3 +555,133 @@ async def test_revalidate_working_set_refreshes_country_code(
     refreshed = repo.list_proxies(db_conn, status="working")
     assert len(refreshed) == 1
     assert refreshed[0].country_code == "NL"
+
+
+# --- T24 stage-c: speed-test top-N (FR-17, VR-7, AC-V1) -----------------
+
+
+def _varying_latency_fake_test_configs(
+    monkeypatch: pytest.MonkeyPatch, latency_by_identity: dict[str, int]
+) -> None:
+    """Like `_all_working_fake_test_configs` but with a caller-chosen
+    latency per identity, so the top-N ranking has something to actually
+    rank by (the shared-latency fake elsewhere makes ranking ambiguous).
+    """
+
+    async def fake_test_configs(
+        configs: object,
+        *,
+        xray_bin: Path,
+        test_workers: int,
+        connect_timeout_s: float,
+        probe_timeout_s: float,
+        probe_url: str,
+    ) -> list[EngineTestResult]:
+        return [
+            EngineTestResult(
+                identity=cfg.identity,  # type: ignore[attr-defined]
+                status="working",
+                latency_ms=latency_by_identity[cfg.identity],  # type: ignore[attr-defined]
+                resolved_ip="203.0.113.1",
+            )
+            for cfg in configs  # type: ignore[attr-defined]
+        ]
+
+    monkeypatch.setattr(scheduler_loop, "test_configs", fake_test_configs)
+
+
+def _speed_kbps_500_fake_speed_test_configs(
+    monkeypatch: pytest.MonkeyPatch, calls: list[list[str]]
+) -> None:
+    """Fakes `speed_test_configs`, recording each call's identities (in
+    order) into `calls` so a test can assert exactly which configs stage-c
+    was invoked on, and returns a fixed 500 kbps for each.
+    """
+
+    async def fake_speed_test_configs(
+        configs: object,
+        *,
+        xray_bin: Path,
+        test_workers: int,
+        connect_timeout_s: float,
+        probe_timeout_s: float,
+        probe_url: str,
+    ) -> list[EngineSpeedResult]:
+        identities = [cfg.identity for cfg in configs]  # type: ignore[attr-defined]
+        calls.append(identities)
+        return [EngineSpeedResult(identity=i, speed_kbps=500) for i in identities]
+
+    monkeypatch.setattr(scheduler_loop, "speed_test_configs", fake_speed_test_configs)
+
+
+async def test_run_scan_speed_tests_only_top_n_lowest_latency_working_proxies(
+    db_conn: sqlite3.Connection,
+    db_path: Path,
+    vmess_uri: str,
+    vless_uri: str,
+    trojan_uri: str,
+    ss_sip002_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from app.parser.extract import extract_configs
+
+    identity_of = {
+        "vmess": extract_configs(vmess_uri)[0].identity,
+        "vless": extract_configs(vless_uri)[0].identity,
+        "trojan": extract_configs(trojan_uri)[0].identity,
+        "ss": extract_configs(ss_sip002_uri)[0].identity,
+    }
+    latency_by_identity = {
+        identity_of["vless"]: 10,  # lowest -> in top-2
+        identity_of["ss"]: 20,  # 2nd lowest -> in top-2
+        identity_of["trojan"]: 30,  # not in top-2
+        identity_of["vmess"]: 50,  # not in top-2
+    }
+
+    _seed_channel(db_conn, 1001, "Channel A")
+    telegram = FakeTelegramService()
+    telegram.history = {1001: [f"{vmess_uri}\n{vless_uri}\n{trojan_uri}\n{ss_sip002_uri}"]}
+    _varying_latency_fake_test_configs(monkeypatch, latency_by_identity)
+    speed_calls: list[list[str]] = []
+    _speed_kbps_500_fake_speed_test_configs(monkeypatch, speed_calls)
+    repo.set_settings(db_conn, {"speedtest_top_n": "2"})
+
+    scheduler = Scheduler(telegram, db_conn, xray_bin=Path("/fake/xray"))  # type: ignore[arg-type]
+    result = await scheduler.run_scan()
+
+    assert result.working == 4
+    # Stage-c was invoked exactly once, on exactly the 2 lowest-latency
+    # identities (VR-7 top-N=2).
+    assert speed_calls == [[identity_of["vless"], identity_of["ss"]]]
+
+    rows = {row.identity: row for row in repo.list_proxies(db_conn, status="working")}
+    assert rows[identity_of["vless"]].speed_kbps == 500
+    assert rows[identity_of["ss"]].speed_kbps == 500
+    # The rest ("—" in the UI) got no speed test at all.
+    assert rows[identity_of["trojan"]].speed_kbps is None
+    assert rows[identity_of["vmess"]].speed_kbps is None
+
+
+async def test_run_scan_speedtest_top_n_zero_disables_speed_test_entirely(
+    db_conn: sqlite3.Connection,
+    db_path: Path,
+    vmess_uri: str,
+    vless_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _seed_channel(db_conn, 1001, "Channel A")
+    telegram = FakeTelegramService()
+    telegram.history = {1001: [f"{vmess_uri}\n{vless_uri}"]}
+    _all_working_fake_test_configs(monkeypatch)
+    speed_calls: list[list[str]] = []
+    _speed_kbps_500_fake_speed_test_configs(monkeypatch, speed_calls)
+    repo.set_settings(db_conn, {"speedtest_top_n": "0"})
+
+    scheduler = Scheduler(telegram, db_conn, xray_bin=Path("/fake/xray"))  # type: ignore[arg-type]
+    await scheduler.run_scan()
+
+    # speedtest_top_n=0 -> stage-c never even invoked, all speed_kbps null.
+    assert speed_calls == []
+    rows = repo.list_proxies(db_conn, status="working")
+    assert len(rows) == 2
+    assert all(row.speed_kbps is None for row in rows)

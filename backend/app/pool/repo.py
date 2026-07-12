@@ -50,6 +50,22 @@ def get_setting(conn: sqlite3.Connection, key: str) -> str | None:
     return row["value"] if row is not None else None
 
 
+def set_settings(conn: sqlite3.Connection, values: dict[str, str]) -> None:
+    """Overwrite the given settings keys in one transaction (T24, `PUT
+    /api/settings`, EC-9 "transactional; on failure prior values stay").
+    `values` is already validated by `api/models.py` before this is ever
+    called — this function itself just performs the write, atomically:
+    `executemany` inside sqlite3's default (autocommit-off) transaction
+    means either every row updates or, on an unexpected DB error, none do
+    (the single `conn.commit()` only runs after all rows succeed).
+    """
+    conn.executemany(
+        "UPDATE settings SET value = ? WHERE key = ?",
+        [(value, key) for key, value in values.items()],
+    )
+    conn.commit()
+
+
 @dataclass(frozen=True)
 class ChannelSeed:
     """One dialog to upsert into `channels` (ARCH §3 columns this module
@@ -202,6 +218,13 @@ class ProxyUpsert:
     # keeps compiling unchanged — same pattern as T15's `events: EventHub
     # | None = None` on `Scheduler.__init__`.
     country_code: str | None = None
+    # T24: stage-c result (FR-17), `None` when this proxy wasn't in this
+    # run's top-N speed-test batch (or top-N testing is disabled,
+    # speedtest_top_n=0) — same defaulted-for-compat pattern as
+    # `country_code` above. Refreshed on every upsert like `latency_ms`
+    # (not preserved like `raw_uri`): a proxy that drops out of the top-N
+    # on a later run must go back to "—", not keep a stale value (AC-V1).
+    speed_kbps: int | None = None
 
 
 def upsert_working_proxies(conn: sqlite3.Connection, proxies: Sequence[ProxyUpsert]) -> int:
@@ -233,11 +256,12 @@ def upsert_working_proxies(conn: sqlite3.Connection, proxies: Sequence[ProxyUpse
         """
         INSERT INTO proxies (
             identity, raw_uri, protocol, address, port, remark, transport,
-            security, status, latency_ms, country_code, first_channel,
-            first_seen, last_tested
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'working', ?, ?, ?, ?, ?)
+            security, status, latency_ms, speed_kbps, country_code,
+            first_channel, first_seen, last_tested
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'working', ?, ?, ?, ?, ?, ?)
         ON CONFLICT(identity) DO UPDATE SET
             latency_ms = excluded.latency_ms,
+            speed_kbps = excluded.speed_kbps,
             country_code = excluded.country_code,
             last_tested = excluded.last_tested
         """,
@@ -252,6 +276,7 @@ def upsert_working_proxies(conn: sqlite3.Connection, proxies: Sequence[ProxyUpse
                 p.transport,
                 p.security,
                 p.latency_ms,
+                p.speed_kbps,
                 p.country_code,
                 p.first_channel,
                 p.first_seen,

@@ -25,6 +25,7 @@ from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from pathlib import Path
 
+import httpx
 import pytest
 
 from app.parser.models import ParsedConfig
@@ -306,3 +307,157 @@ def test_test_result_is_frozen_dataclass() -> None:
 
     with pytest.raises(AttributeError):
         result.status = "dead"  # type: ignore[misc]
+
+
+# --- stage-c: speed_test_configs (T24, FR-17) --------------------------
+
+
+def _build_fake_measure_speed(
+    *,
+    kbps: int = 1000,
+    raise_error: Exception | None = None,
+    hang: bool = False,
+) -> Callable[[int, str, float], Awaitable[int]]:
+    """A fake `_measure_speed_via_socks` — mirrors `_build_fake_probe`'s
+    shape but for stage-c: returns a fixed kbps, raises a given exception,
+    or hangs (for the timeout test).
+    """
+
+    async def fake_measure(port: int, probe_url: str, timeout_s: float) -> int:
+        if hang:
+            await asyncio.Event().wait()  # never set: hangs until cancelled/timed out
+        if raise_error is not None:
+            raise raise_error
+        return kbps
+
+    return fake_measure
+
+
+async def test_speed_test_returns_kbps_for_successful_config(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    runners: list[_FakeRunner] = []
+    monkeypatch.setattr(engine, "run_xray", _build_fake_run_xray(runners))
+    monkeypatch.setattr(engine, "_measure_speed_via_socks", _build_fake_measure_speed(kbps=2048))
+    cfg = _make_config("id-fast", address="203.0.113.60")
+
+    results = await engine.speed_test_configs(
+        [cfg],
+        xray_bin=_XRAY_BIN,
+        test_workers=5,
+        connect_timeout_s=2.0,
+        probe_timeout_s=2.0,
+        probe_url="http://probe.invalid/speed",
+    )
+
+    assert results == [engine.SpeedResult(identity="id-fast", speed_kbps=2048)]
+    assert runners[0].stopped is True  # xray subprocess released, not leaked
+
+
+async def test_speed_test_returns_none_on_spawn_failure(monkeypatch: pytest.MonkeyPatch) -> None:
+    @asynccontextmanager
+    async def failing_run_xray(
+        cfg: ParsedConfig, xray_bin: Path, *, ready_timeout_s: float
+    ) -> AsyncIterator[_FakeRunner]:
+        raise engine.XraySpawnError("boom")
+        yield  # pragma: no cover - unreachable, satisfies the generator shape
+
+    monkeypatch.setattr(engine, "run_xray", failing_run_xray)
+    cfg = _make_config("id-spawn-fail", address="203.0.113.61")
+
+    results = await engine.speed_test_configs(
+        [cfg],
+        xray_bin=_XRAY_BIN,
+        test_workers=5,
+        connect_timeout_s=2.0,
+        probe_timeout_s=2.0,
+        probe_url="http://probe.invalid/speed",
+    )
+
+    assert results == [engine.SpeedResult(identity="id-spawn-fail", speed_kbps=None)]
+
+
+async def test_speed_test_returns_none_on_timeout(monkeypatch: pytest.MonkeyPatch) -> None:
+    runners: list[_FakeRunner] = []
+    monkeypatch.setattr(engine, "run_xray", _build_fake_run_xray(runners))
+    monkeypatch.setattr(engine, "_measure_speed_via_socks", _build_fake_measure_speed(hang=True))
+    cfg = _make_config("id-hang", address="203.0.113.62")
+
+    results = await engine.speed_test_configs(
+        [cfg],
+        xray_bin=_XRAY_BIN,
+        test_workers=5,
+        connect_timeout_s=0.05,
+        probe_timeout_s=0.05,
+        probe_url="http://probe.invalid/speed",
+    )
+
+    assert results == [engine.SpeedResult(identity="id-hang", speed_kbps=None)]
+    assert runners[0].stopped is True
+
+
+async def test_speed_test_returns_none_on_http_error(monkeypatch: pytest.MonkeyPatch) -> None:
+    runners: list[_FakeRunner] = []
+    monkeypatch.setattr(engine, "run_xray", _build_fake_run_xray(runners))
+    monkeypatch.setattr(
+        engine,
+        "_measure_speed_via_socks",
+        _build_fake_measure_speed(raise_error=httpx.HTTPError("connection refused")),
+    )
+    cfg = _make_config("id-http-fail", address="203.0.113.63")
+
+    results = await engine.speed_test_configs(
+        [cfg],
+        xray_bin=_XRAY_BIN,
+        test_workers=5,
+        connect_timeout_s=2.0,
+        probe_timeout_s=2.0,
+        probe_url="http://probe.invalid/speed",
+    )
+
+    assert results == [engine.SpeedResult(identity="id-http-fail", speed_kbps=None)]
+
+
+async def test_speed_test_bounded_concurrency_never_exceeds_test_workers(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    runners: list[_FakeRunner] = []
+    monkeypatch.setattr(engine, "run_xray", _build_fake_run_xray(runners))
+
+    in_flight = [0]
+    max_in_flight = [0]
+
+    async def fake_measure(port: int, probe_url: str, timeout_s: float) -> int:
+        in_flight[0] += 1
+        max_in_flight[0] = max(max_in_flight[0], in_flight[0])
+        try:
+            await asyncio.sleep(0.02)
+            return 500
+        finally:
+            in_flight[0] -= 1
+
+    monkeypatch.setattr(engine, "_measure_speed_via_socks", fake_measure)
+
+    test_workers = 2
+    configs = [_make_config(f"id-{i}", address="203.0.113.70") for i in range(6)]
+
+    results = await engine.speed_test_configs(
+        configs,
+        xray_bin=_XRAY_BIN,
+        test_workers=test_workers,
+        connect_timeout_s=2.0,
+        probe_timeout_s=2.0,
+        probe_url="http://probe.invalid/speed",
+    )
+
+    assert len(results) == 6
+    assert all(r.speed_kbps == 500 for r in results)
+    assert max_in_flight[0] == test_workers
+    assert in_flight[0] == 0
+
+
+def test_speed_result_is_frozen_dataclass() -> None:
+    result = engine.SpeedResult(identity="x", speed_kbps=100)
+
+    with pytest.raises(AttributeError):
+        result.speed_kbps = 200  # type: ignore[misc]

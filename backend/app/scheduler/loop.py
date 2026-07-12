@@ -59,6 +59,15 @@ site (this module's existing tests) keeps compiling unchanged — same
 pattern as T15's `events: EventHub | None = None` — and a `None` db means
 every lookup this batch does is a no-op miss, without even trying to open
 a reader.
+
+T24 adds stage-c speed testing (FR-17, VR-7) via `_speed_test_top_n`,
+called only from `_run_scan_body`'s catch-up path (not revalidation or
+live-forward — PLAN C4 scopes stage-c to "not a global sortable metric",
+and the catch-up batch is the one place a fresh `test_configs` run just
+produced a full latency-ranked batch to pick a top-N from). Settings are
+re-read fresh every cycle already (T17/AC-V6), so a saved
+`speedtest_top_n` change applies starting the next cycle like every other
+runtime-tunable knob.
 """
 
 from __future__ import annotations
@@ -78,7 +87,7 @@ from app.parser.extract import extract_configs
 from app.parser.models import ParsedConfig
 from app.pool import repo
 from app.telegram.client import TelegramService
-from app.testing.engine import TestResult, test_configs
+from app.testing.engine import SpeedResult, TestResult, speed_test_configs, test_configs
 
 logger = logging.getLogger(__name__)
 
@@ -316,6 +325,41 @@ class Scheduler:
             )
         )
 
+    async def _speed_test_top_n(
+        self,
+        working_results: Sequence[TestResult],
+        configs_by_identity: Mapping[str, ParsedConfig],
+        settings: Mapping[str, str],
+    ) -> dict[str, int]:
+        """T24 stage-c (FR-17, VR-7): speed-test the top-N lowest-latency
+        configs from THIS batch of `working_results` (the scan run that
+        just finished stage-a/b), keyed by identity. `speedtest_top_n=0`
+        disables stage-c entirely — returns an empty dict, so every
+        `ProxyUpsert` this cycle gets `speed_kbps=None` via `.get()` (AC:
+        "k=0 disables speed testing entirely, all speed_kbps null"). A
+        config stage-c couldn't measure (spawn/timeout/HTTP failure) is
+        simply absent from the returned dict too — same `.get()` fallback,
+        it does not demote the proxy's already-decided `working` status.
+        """
+        top_n = int(settings["speedtest_top_n"])
+        if top_n <= 0 or not working_results:
+            return {}
+        ranked = sorted(
+            working_results,
+            key=lambda r: r.latency_ms if r.latency_ms is not None else 0,
+        )
+        top_batch = ranked[:top_n]
+        configs = [configs_by_identity[r.identity] for r in top_batch]
+        speed_results: list[SpeedResult] = await speed_test_configs(
+            configs,
+            xray_bin=self._xray_bin,
+            test_workers=int(settings["test_workers"]),
+            connect_timeout_s=float(settings["connect_timeout_s"]),
+            probe_timeout_s=float(settings["probe_timeout_s"]),
+            probe_url=settings["probe_url"],
+        )
+        return {r.identity: r.speed_kbps for r in speed_results if r.speed_kbps is not None}
+
     async def run_scan(self) -> ScanResult:
         """The manual-scan path (ARCH §2, FR-19/20).
 
@@ -468,6 +512,11 @@ class Scheduler:
         # T19: one country-code lookup per working result, keyed off each
         # result's own stage-a `resolved_ip` (NFR-9 — no second DNS call).
         country_codes = await self._country_codes_for(working_results)
+        # T24 stage-c (FR-17): speed-test the top-N lowest-latency configs
+        # from THIS batch, keyed by identity — see `_speed_test_top_n`.
+        speed_by_identity = await self._speed_test_top_n(
+            working_results, unique_by_identity, settings
+        )
         working_upserts = [
             repo.ProxyUpsert(
                 identity=result.identity,
@@ -479,6 +528,7 @@ class Scheduler:
                 transport=unique_by_identity[result.identity].transport,
                 security=unique_by_identity[result.identity].security,
                 latency_ms=result.latency_ms,
+                speed_kbps=speed_by_identity.get(result.identity),
                 country_code=country_code,
                 first_channel=first_channel_by_identity[result.identity],
                 first_seen=now,
