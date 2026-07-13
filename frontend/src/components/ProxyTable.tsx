@@ -55,6 +55,9 @@ interface ProxyTableProps {
   onBlacklistToggle: (proxy: Proxy) => void;
   pinningIds: ReadonlySet<number>;
   blacklistingIds: ReadonlySet<number>;
+  selectedIds: ReadonlySet<number>;
+  onToggleSelect: (id: number) => void;
+  onToggleSelectAll: (checked: boolean) => void;
 }
 
 const DEFAULT_ROW_H = 36;
@@ -138,6 +141,71 @@ function HeaderCell(props: HeaderCellProps) {
   );
 }
 
+/** Row/header selection checkbox — direct port of ChannelTable.tsx's
+ * `SelectionCheckbox` (002's bulk-bar precedent, TASKS.md T5): same visual
+ * language as DESIGN.md §5 "Checkbox (channel toggle S2)" (border/accent/
+ * focus-ring tokens) but no `saving` pulse (selection never round-trips to
+ * the server) and supports `indeterminate` for the header's
+ * some-but-not-all-visible-rows-selected state (native DOM property, set
+ * imperatively via ref — not a JSX attribute). */
+function SelectionCheckbox(props: {
+  checked: boolean;
+  indeterminate?: boolean;
+  label: string;
+  onChange: (next: boolean) => void;
+}) {
+  const ref = useRef<HTMLInputElement>(null);
+  useEffect(() => {
+    if (ref.current) {
+      ref.current.indeterminate = props.indeterminate ?? false;
+    }
+  }, [props.indeterminate]);
+  const border = props.checked || props.indeterminate ? "border-accent" : "border-border hover:border-border-strong";
+  return (
+    <span className="relative flex h-touch w-touch shrink-0 items-center justify-center">
+      <input
+        ref={ref}
+        type="checkbox"
+        checked={props.checked}
+        onChange={(e) => props.onChange(e.target.checked)}
+        aria-label={props.label}
+        className={[
+          "h-4 w-4 shrink-0 cursor-pointer appearance-none rounded-sm border bg-surface transition-colors duration-fast",
+          props.checked || props.indeterminate ? "bg-accent" : "",
+          "focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus-ring",
+          "focus-visible:ring-offset-2 focus-visible:ring-offset-surface",
+          border,
+        ].join(" ")}
+      />
+      {props.checked && !props.indeterminate && (
+        <svg
+          aria-hidden="true"
+          viewBox="0 0 16 16"
+          className="pointer-events-none absolute h-3 w-3 text-accent-foreground"
+        >
+          <path
+            d="M3 8.5l3 3 7-7"
+            fill="none"
+            stroke="currentColor"
+            strokeWidth="2"
+            strokeLinecap="round"
+            strokeLinejoin="round"
+          />
+        </svg>
+      )}
+      {props.indeterminate && (
+        <svg
+          aria-hidden="true"
+          viewBox="0 0 16 16"
+          className="pointer-events-none absolute h-3 w-3 text-accent-foreground"
+        >
+          <path d="M4 8h8" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" />
+        </svg>
+      )}
+    </span>
+  );
+}
+
 interface RowProps {
   proxy: Proxy;
   visibleColumns: ReadonlySet<ToggleableColumn>;
@@ -147,6 +215,8 @@ interface RowProps {
   onBlacklistToggle: (proxy: Proxy) => void;
   pinning: boolean;
   blacklisting: boolean;
+  selected: boolean;
+  onToggleSelect: (id: number) => void;
 }
 
 function ProxyRow(props: RowProps) {
@@ -154,6 +224,13 @@ function ProxyRow(props: RowProps) {
   const tier = latencyTier(proxy.latency_ms);
   return (
     <tr className="group h-row border-b border-border transition-colors duration-fast last:border-b-0 hover:bg-surface-overlay focus-within:bg-surface-overlay">
+      <td className="w-touch px-2 py-1">
+        <SelectionCheckbox
+          checked={props.selected}
+          label={`${props.selected ? "Deselect" : "Select"} proxy ${proxy.address}:${proxy.port}`}
+          onChange={() => props.onToggleSelect(proxy.id)}
+        />
+      </td>
       <td
         className={`w-touch px-2 py-1 ${
           proxy.pinned ? "border-l-[length:var(--marker-pin)] border-l-accent" : ""
@@ -246,7 +323,11 @@ export default function ProxyTable(props: ProxyTableProps) {
   const topSpacer = startIndex * rowH;
   const bottomSpacer = (total - endIndex) * rowH;
 
-  const columnCount = 1 /* status */ + props.visibleColumns.size + 2 /* protocol+address always on */ + 1 /* latency */ + 1 /* actions */;
+  const allVisibleSelected = total > 0 && props.proxies.every((p) => props.selectedIds.has(p.id));
+  const someVisibleSelected = !allVisibleSelected && props.proxies.some((p) => props.selectedIds.has(p.id));
+
+  const columnCount =
+    1 /* selection */ + 1 /* status */ + props.visibleColumns.size + 2 /* protocol+address always on */ + 1 /* latency */ + 1 /* actions */;
 
   return (
     <div
@@ -257,6 +338,14 @@ export default function ProxyTable(props: ProxyTableProps) {
       <table className="w-full min-w-[960px] border-collapse text-body">
         <thead>
           <tr className="h-row border-b border-border bg-surface-raised text-left text-label text-muted-foreground">
+            <th scope="col" className="w-touch px-2 py-1 font-medium">
+              <SelectionCheckbox
+                checked={allVisibleSelected}
+                indeterminate={someVisibleSelected}
+                label={allVisibleSelected ? "Deselect all proxies" : "Select all proxies"}
+                onChange={(next) => props.onToggleSelectAll(next)}
+              />
+            </th>
             <th scope="col" className="w-touch px-2 py-1 font-medium">
               <span className="sr-only">Status</span>
             </th>
@@ -350,6 +439,8 @@ export default function ProxyTable(props: ProxyTableProps) {
               onBlacklistToggle={props.onBlacklistToggle}
               pinning={props.pinningIds.has(proxy.id)}
               blacklisting={props.blacklistingIds.has(proxy.id)}
+              selected={props.selectedIds.has(proxy.id)}
+              onToggleSelect={props.onToggleSelect}
             />
           ))}
           {bottomSpacer > 0 && (

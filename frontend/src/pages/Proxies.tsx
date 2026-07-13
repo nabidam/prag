@@ -29,6 +29,7 @@ import {
   useProxies,
   useScanStatus,
   useStartScan,
+  useTestProxies,
   type Proxy,
 } from "@/lib/api";
 import { useConnectionStatus } from "@/lib/ws";
@@ -114,6 +115,7 @@ export default function Proxies() {
   const startScan = useStartScan();
   const pinProxy = usePinProxy();
   const setProxyStatus = useSetProxyStatus();
+  const testProxies = useTestProxies();
   const wsConnected = useConnectionStatus();
   const { message, show } = useToast();
 
@@ -133,6 +135,10 @@ export default function Proxies() {
   const [qrProxy, setQrProxy] = useState<Proxy | null>(null);
   const [pinningIds, setPinningIds] = useState<Set<number>>(new Set());
   const [blacklistingIds, setBlacklistingIds] = useState<Set<number>>(new Set());
+  // T5 (003-manual-proxy-test): rows checked for a bulk manual test, same
+  // pattern as 002 Channels.tsx's `selectedIds` — orthogonal to
+  // search/sort/filter state (survives a manual test per TASKS.md AC).
+  const [selectedIds, setSelectedIds] = useState<Set<number>>(new Set());
 
   const isScanActive = scanStatusQuery.data !== undefined && scanStatusQuery.data.state !== "idle";
   const proxiesQuery = useProxies({ polling: isScanActive || !wsConnected, status });
@@ -252,6 +258,42 @@ export default function Proxies() {
     );
   }
 
+  function handleToggleSelect(id: number) {
+    setSelectedIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  }
+
+  // Select-all operates on `sorted` — the already-filtered/visible rows
+  // (TASKS.md T5 AC: "narrowing the table with a search query then clicking
+  // header-select checks only the narrowed set, not filtered-out rows"),
+  // not the unfiltered `proxies`.
+  function handleToggleSelectAll(checked: boolean) {
+    setSelectedIds(checked ? new Set(sorted.map((p) => p.id)) : new Set());
+  }
+
+  function handleBulkTest(mode: "latency" | "speed") {
+    const ids = Array.from(selectedIds);
+    if (ids.length === 0) return;
+    testProxies.mutate(
+      { ids, mode },
+      {
+        // Clears-on-success (002 Task 4's same choice — "action bar, not a
+        // status view"). A failed request leaves selection as-is so the
+        // user can retry.
+        onSuccess: () => setSelectedIds(new Set()),
+      },
+    );
+  }
+
+  // Blacklisted proxies can never enter a test batch (backend also refuses
+  // to flip them, Task 1) — hiding the test buttons in the Blacklisted
+  // status view is the clear-affordance option TASKS.md T5 calls out.
+  const canBulkTest = status !== "blacklisted";
+
   return (
     <div className="flex h-full min-h-0 flex-col gap-4 p-5">
       <h1 className="sr-only">Proxies</h1>
@@ -322,6 +364,43 @@ export default function Proxies() {
         </div>
       )}
 
+      {selectedIds.size > 0 && (
+        <div
+          role="status"
+          aria-live="polite"
+          className="flex flex-wrap items-center gap-3 rounded-md border border-border bg-surface-raised px-4 py-3"
+        >
+          <p className="text-label text-foreground">{selectedIds.size} selected</p>
+          <div className="flex items-center gap-2">
+            {canBulkTest && (
+              <>
+                <button
+                  type="button"
+                  className={SECONDARY_BUTTON}
+                  onClick={() => handleBulkTest("latency")}
+                  disabled={testProxies.isPending}
+                  aria-busy={testProxies.isPending}
+                >
+                  Test latency
+                </button>
+                <button
+                  type="button"
+                  className={SECONDARY_BUTTON}
+                  onClick={() => handleBulkTest("speed")}
+                  disabled={testProxies.isPending}
+                  aria-busy={testProxies.isPending}
+                >
+                  Speed test
+                </button>
+              </>
+            )}
+            <button type="button" className={SECONDARY_BUTTON} onClick={() => setSelectedIds(new Set())}>
+              Deselect all
+            </button>
+          </div>
+        </div>
+      )}
+
       {!isInitialLoading && sorted.length > 0 && (
         <ProxyTable
           proxies={sorted}
@@ -335,6 +414,9 @@ export default function Proxies() {
           onBlacklistToggle={handleBlacklistToggle}
           pinningIds={pinningIds}
           blacklistingIds={blacklistingIds}
+          selectedIds={selectedIds}
+          onToggleSelect={handleToggleSelect}
+          onToggleSelectAll={handleToggleSelectAll}
         />
       )}
 
