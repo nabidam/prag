@@ -320,6 +320,15 @@ request and invalidates on settle.
 
 **Estimated difficulty:** small (~25-40 lines)
 
+**Status:** DONE — commit `4fcf3f6`. Verification evidence: `npm run build`
+(`tsc -b --noEmit && vite build`) in `frontend/` passes clean — the declared
+`useTestProxies(): UseMutationResult<{status:"started"|"queued"}, ApiError,
+{ids:number[]; mode:"latency"|"speed"}>` signature type-checks against
+`useMutation`'s generics with no cast. Code review: body sent is
+`{proxy_ids: ids, mode}` via `apiFetch`; no `onMutate`; `onSettled` calls
+`invalidateQueries({queryKey: PROXIES_KEY})`, matching `useStartScan`'s
+non-optimistic shape. Only `frontend/src/lib/api.ts` modified.
+
 ---
 
 ## Task 5 — Frontend: S1 selection column + bulk test bar
