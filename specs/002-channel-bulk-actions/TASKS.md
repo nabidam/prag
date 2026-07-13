@@ -152,7 +152,19 @@ on missing ids (matches single-channel `404 not_found` contract).
 
 ---
 
-## Task 3 — Frontend: `useBulkToggleChannels` hook
+## Task 3 — Frontend: `useBulkToggleChannels` hook — DONE (9fd5b81)
+
+**Verification evidence:** `cd frontend && npm run build` (`tsc -b --noEmit
+&& vite build`) passed clean with the new hook in place, proving the
+declared signature (`UseMutationResult<{updated:number[]}, ApiError,
+{ids:number[]; enabled:boolean}, {previous?:Channel[]}>`) type-checks
+against `useMutation`'s generics and against how it will be called.
+Diffed against `useToggleChannel` (api.ts:211-241): same
+`cancelQueries`/snapshot/optimistic-`setQueryData`/`return {previous}`
+`onMutate`, same rollback-on-`onError`, same `invalidateQueries` on
+`onSettled`; body sent is `{channel_ids: ids, enabled}` matching Task 2's
+contract exactly. No component/runtime test added per CONVENTIONS.md ("no
+heavy FE test suite at v1... rely on DEMO GATES") — exercised in Task 4.
 
 **Objective:** `lib/api.ts` mutation hook wrapping the new bulk endpoint,
 same optimistic-update/rollback shape as `useToggleChannel` (api.ts:211-241).
