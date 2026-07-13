@@ -452,6 +452,54 @@ export function useStartScan(): UseMutationResult<ScanStartResult, ApiError, voi
   });
 }
 
+// ---------------------------------------------------------------------------
+// Settings (ARCH §4 "Settings" table; S3 Settings page, TASKS.md T25). Shapes
+// defined here rather than lib/types.ts, same convention the sections above
+// use — T25 only touches this file, Settings.tsx and SettingsForm.tsx.
+
+/** `GET`/`PUT /api/settings` response shape — mirrors backend
+ * `SettingsResponse` field-for-field (ARCH §4 "the 6 knobs"). The `settings`
+ * table is always seeded with defaults on first backend startup (ARCH §3),
+ * so this is never partial/undefined once the query resolves. */
+export interface Settings {
+  scan_interval_min: number;
+  test_workers: number;
+  connect_timeout_s: number;
+  probe_timeout_s: number;
+  probe_url: string;
+  speedtest_top_n: number;
+}
+
+const SETTINGS_KEY = ["settings"] as const;
+
+/** GET /api/settings — S3's form source (SettingsForm.tsx). */
+export function useSettings(): UseQueryResult<Settings, ApiError> {
+  return useQuery({
+    queryKey: SETTINGS_KEY,
+    queryFn: () => apiFetch<Settings>("/api/settings"),
+  });
+}
+
+/** PUT /api/settings — S3 Save (VR-3..9 validated client-side before this
+ * ever fires; the backend re-validates the same ranges server-side and
+ * 400s with `{field, message}` on mismatch, EC-9). Writes the response
+ * straight into the cache (same "paint from the mutation response" shape
+ * `useRefreshChannels` uses above) so `Settings.tsx` sees its own save
+ * land without an extra round-trip GET. */
+export function useUpdateSettings(): UseMutationResult<Settings, ApiError, Settings> {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (body) =>
+      apiFetch<Settings>("/api/settings", {
+        method: "PUT",
+        body: JSON.stringify(body),
+      }),
+    onSuccess: (data) => {
+      queryClient.setQueryData(SETTINGS_KEY, data);
+    },
+  });
+}
+
 /** The absolute `/sub` URL the user pastes into a v2rayNG-style client (F1
  * step 8, ARCH §4 `GET /sub`). Not a query hook — `/sub`'s body is fetched
  * by the *subscription client*, never by this app; the frontend only ever
