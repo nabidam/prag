@@ -17,6 +17,7 @@ import ChannelTable, { type SortColumn, type SortDir } from "@/components/Channe
 import {
   ApiError,
   type Channel,
+  useBulkToggleChannels,
   useChannels,
   useRefreshChannels,
   useScanStatus,
@@ -73,10 +74,16 @@ export default function Channels() {
   const channelsQuery = useChannels();
   const refreshChannels = useRefreshChannels();
   const toggleChannel = useToggleChannel();
+  const bulkToggleChannels = useBulkToggleChannels();
   const startScan = useStartScan();
   const startBackfill = useStartBackfill();
   const scanStatusQuery = useScanStatus();
   const [savingIds, setSavingIds] = useState<Set<number>>(new Set());
+  // T4 (002-channel-bulk-actions): rows checked for a bulk enable/disable,
+  // same Set<number> pattern as `savingIds` above. Not cleared on search —
+  // per the mini-spec AC a row filtered out of view may stay "selected but
+  // not visible" and still count toward the next bulk action.
+  const [selectedIds, setSelectedIds] = useState<Set<number>>(new Set());
   const [isBackfillModalOpen, setIsBackfillModalOpen] = useState(false);
   const [search, setSearch] = useState("");
   const [sortColumn, setSortColumn] = useState<SortColumn | null>(null);
@@ -168,6 +175,39 @@ export default function Channels() {
             return next;
           });
         },
+      },
+    );
+  }
+
+  function handleToggleSelect(id: number) {
+    setSelectedIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) {
+        next.delete(id);
+      } else {
+        next.add(id);
+      }
+      return next;
+    });
+  }
+
+  // Select-all operates on `sorted` — the already-filtered/visible rows
+  // (TASKS.md T4 AC: "selects only the narrowed set, not hidden rows"), not
+  // the unfiltered `channels`.
+  function handleToggleSelectAll(checked: boolean) {
+    setSelectedIds(checked ? new Set(sorted.map((c) => c.id)) : new Set());
+  }
+
+  function handleBulkToggle(enabled: boolean) {
+    const ids = Array.from(selectedIds);
+    if (ids.length === 0) return;
+    bulkToggleChannels.mutate(
+      { ids, enabled },
+      {
+        // Clears-on-success (mini-spec AC: "pick clears-on-success" — the
+        // bar is for taking action, not reviewing status). A failed/rolled
+        // back request leaves selection as-is so the user can retry.
+        onSuccess: () => setSelectedIds(new Set()),
       },
     );
   }
@@ -308,6 +348,36 @@ export default function Channels() {
         </div>
       )}
 
+      {selectedIds.size > 0 && (
+        <div
+          role="status"
+          aria-live="polite"
+          className="flex flex-wrap items-center gap-3 rounded-md border border-border bg-surface-raised px-4 py-3"
+        >
+          <p className="text-label text-foreground">{selectedIds.size} selected</p>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              className={SECONDARY_BUTTON}
+              onClick={() => handleBulkToggle(true)}
+              disabled={bulkToggleChannels.isPending}
+              aria-busy={bulkToggleChannels.isPending}
+            >
+              Enable selected
+            </button>
+            <button
+              type="button"
+              className={SECONDARY_BUTTON}
+              onClick={() => handleBulkToggle(false)}
+              disabled={bulkToggleChannels.isPending}
+              aria-busy={bulkToggleChannels.isPending}
+            >
+              Disable selected
+            </button>
+          </div>
+        </div>
+      )}
+
       {!isInitialLoading && channels !== undefined && sorted.length > 0 && (
         <ChannelTable
           channels={sorted}
@@ -316,6 +386,9 @@ export default function Channels() {
           sortColumn={sortColumn}
           sortDir={sortDir}
           onSort={handleSort}
+          selectedIds={selectedIds}
+          onToggleSelect={handleToggleSelect}
+          onToggleSelectAll={handleToggleSelectAll}
         />
       )}
 

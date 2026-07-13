@@ -9,6 +9,17 @@
 // HeaderCell shape ProxyTable.tsx already established — duplicated locally
 // rather than imported since this task's file scope is
 // Channels.tsx/ChannelTable.tsx only.
+//
+// TASKS.md T4 (002-channel-bulk-actions) adds a second, distinct checkbox
+// column: row *selection* (for the bulk action bar), not the row's
+// enabled/disabled scanning state (`ChannelToggle` below, unchanged). The
+// two live in separate `<td>`s so neither semantic overloads the other —
+// DESIGN.md §5's "selected/active none (rows aren't selectable in v1)" line
+// predates this mini-spec's bulk-actions delta, which explicitly adds row
+// selection; the visual language (border/accent/focus-ring tokens) still
+// follows the same "Checkbox" component-state spec.
+
+import { useEffect, useRef } from "react";
 
 import type { Channel } from "@/lib/api";
 
@@ -32,6 +43,15 @@ interface ChannelTableProps {
   sortColumn: SortColumn | null;
   sortDir: SortDir;
   onSort: (column: SortColumn) => void;
+  /** Ids currently selected for a bulk action — distinct from `savingIds`
+   * (in-flight PATCH) and from each row's `enabled` state. */
+  selectedIds: ReadonlySet<number>;
+  onToggleSelect: (id: number) => void;
+  /** Header checkbox: selects/deselects every row currently in `channels`
+   * (the already-filtered/sorted array pages/Channels.tsx passes in) — never
+   * rows hidden by search, since this component only ever sees visible
+   * rows. */
+  onToggleSelectAll: (checked: boolean) => void;
 }
 
 const numberFormatter = new Intl.NumberFormat("en-US");
@@ -141,12 +161,89 @@ function ChannelToggle(props: {
   );
 }
 
+/** Row/header selection checkbox — same visual language as `ChannelToggle`
+ * (border/accent/focus-ring tokens, DESIGN.md §5 "Checkbox" state list) but
+ * a simpler component: no `saving` pulse (selection never round-trips to
+ * the server) and it supports `indeterminate` for the header's
+ * some-but-not-all-visible-rows-selected state (native DOM property, not a
+ * JSX attribute — set imperatively via ref, same reason ProxyTable.tsx's
+ * sibling components don't need this: no other checkbox here needs
+ * indeterminate). */
+function SelectionCheckbox(props: {
+  checked: boolean;
+  indeterminate?: boolean;
+  label: string;
+  onChange: (next: boolean) => void;
+}) {
+  const ref = useRef<HTMLInputElement>(null);
+  useEffect(() => {
+    if (ref.current) {
+      ref.current.indeterminate = props.indeterminate ?? false;
+    }
+  }, [props.indeterminate]);
+  const border = props.checked || props.indeterminate ? "border-accent" : "border-border hover:border-border-strong";
+  return (
+    <span className="relative flex h-touch w-touch shrink-0 items-center justify-center">
+      <input
+        ref={ref}
+        type="checkbox"
+        checked={props.checked}
+        onChange={(e) => props.onChange(e.target.checked)}
+        aria-label={props.label}
+        className={[
+          "h-4 w-4 shrink-0 cursor-pointer appearance-none rounded-sm border bg-surface transition-colors duration-fast",
+          props.checked || props.indeterminate ? "bg-accent" : "",
+          "focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus-ring",
+          "focus-visible:ring-offset-2 focus-visible:ring-offset-surface",
+          border,
+        ].join(" ")}
+      />
+      {props.checked && !props.indeterminate && (
+        <svg
+          aria-hidden="true"
+          viewBox="0 0 16 16"
+          className="pointer-events-none absolute h-3 w-3 text-accent-foreground"
+        >
+          <path
+            d="M3 8.5l3 3 7-7"
+            fill="none"
+            stroke="currentColor"
+            strokeWidth="2"
+            strokeLinecap="round"
+            strokeLinejoin="round"
+          />
+        </svg>
+      )}
+      {props.indeterminate && (
+        <svg
+          aria-hidden="true"
+          viewBox="0 0 16 16"
+          className="pointer-events-none absolute h-3 w-3 text-accent-foreground"
+        >
+          <path d="M4 8h8" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" />
+        </svg>
+      )}
+    </span>
+  );
+}
+
 export default function ChannelTable(props: ChannelTableProps) {
+  const allVisibleSelected =
+    props.channels.length > 0 && props.channels.every((c) => props.selectedIds.has(c.id));
+  const someVisibleSelected = !allVisibleSelected && props.channels.some((c) => props.selectedIds.has(c.id));
   return (
     <div className="min-w-0 flex-1 overflow-auto rounded-md border border-border bg-surface">
       <table className="w-full min-w-[640px] border-collapse text-body">
         <thead>
           <tr className="h-row border-b border-border bg-surface-raised text-left text-label text-muted-foreground">
+            <th scope="col" className="w-touch px-2 py-1 font-medium">
+              <SelectionCheckbox
+                checked={allVisibleSelected}
+                indeterminate={someVisibleSelected}
+                label={allVisibleSelected ? "Deselect all channels" : "Select all channels"}
+                onChange={(next) => props.onToggleSelectAll(next)}
+              />
+            </th>
             <th scope="col" className="w-touch px-2 py-1 font-medium">
               <span className="sr-only">Enabled</span>
             </th>
@@ -188,6 +285,13 @@ export default function ChannelTable(props: ChannelTableProps) {
                 key={channel.id}
                 className="h-row border-b border-border transition-colors duration-fast last:border-b-0 hover:bg-surface-overlay focus-within:bg-surface-overlay"
               >
+                <td className="px-2 py-1">
+                  <SelectionCheckbox
+                    checked={props.selectedIds.has(channel.id)}
+                    label={`${props.selectedIds.has(channel.id) ? "Deselect" : "Select"} ${channel.title}`}
+                    onChange={() => props.onToggleSelect(channel.id)}
+                  />
+                </td>
                 <td className="px-2 py-1">
                   <ChannelToggle
                     checked={channel.enabled}

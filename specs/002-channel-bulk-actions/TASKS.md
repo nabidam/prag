@@ -207,7 +207,25 @@ same optimistic-update/rollback shape as `useToggleChannel` (api.ts:211-241).
 
 ---
 
-## Task 4 — Frontend: selection state, select-all/deselect-all, bulk action bar
+## Task 4 — Frontend: selection state, select-all/deselect-all, bulk action bar — DONE (COMMIT_SHA)
+
+**Verification evidence:** `cd frontend && npm run build` (`tsc -b --noEmit &&
+vite build`) passed clean with the new `selectedIds`/`onToggleSelect`/
+`onToggleSelectAll` props and bulk bar in place. No FE test suite at v1
+(CONVENTIONS.md) — the 7 ACs were verified by code review instead: (1) the
+bar's JSX is gated on `selectedIds.size > 0`, so 0 selected renders nothing;
+(2) the bar renders `{selectedIds.size} selected` plus Enable/Disable
+selected buttons; (3) `ChannelTable`'s header checkbox
+(`allVisibleSelected`/`someVisibleSelected`) is computed from `props.channels`
+which `Channels.tsx` always passes as `sorted` (the filtered/sorted array,
+never raw `channels`), and `handleToggleSelectAll` builds the new Set from
+`sorted.map(c => c.id)`; (4) "Disable selected" calls
+`bulkToggleChannels.mutate({ ids: Array.from(selectedIds), enabled: false })`;
+(5) `onSuccess` clears `selectedIds` (clears-on-success, matching the AC's
+chosen option); (6) `search` state is untouched by any of the new selection
+code — orthogonal `useState`; (7) `selectedIds` is independent local state,
+never derived from or reset by `filtered`/`sorted`, so rows filtered out of
+view stay selected per the AC.
 
 **Objective:** `ChannelTable.tsx` gets a selection checkbox column + header
 select-all checkbox; `Channels.tsx` owns selection state and renders a bulk
