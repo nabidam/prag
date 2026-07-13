@@ -640,7 +640,7 @@ T8 (pure parser) and the T9→T10 engine pair are independent and may be built i
 - **Not doing:** nothing backend (T24 owns it).
 
 ### T26 — Backfill (M2) + backend path  *(chunk C5, part 1)*
-- **Status:** DONE — `<SHA>`. Verification evidence: backend suite 151 passed (up from 139 — 12 new
+- **Status:** DONE — `8e78bd1`. Verification evidence: backend suite 151 passed (up from 139 — 12 new
   tests: `Scheduler.run_backfill` reads `since = live_forward_started_at - minutes*60`, only enabled
   channels, cross-channel dedup to one row, never bumps `last_scanned`/`configs_found`, `state`
   transitions idle→backfilling→idle, and — deterministically via a blocked fake `iter_history` —
