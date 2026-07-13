@@ -97,8 +97,9 @@ States:
 ```
 
 - **Header actions**: **Scan now** is the primary action (starts a scan of enabled channels; disabled with tooltip "scan already running" while one runs). **Backfill** opens M2. **Refresh dialogs** re-seeds the list from the Telegram account (new dialogs appear unchecked; existing rows and their toggles untouched).
-- **Channel table**: checkbox (enabled), title/@username, type (channel/group), member count, last-scanned relative time, configs-found count. Toggling a checkbox saves immediately (no save button). Sortable by title / last scanned / configs found.
-- Eye goes first to the checkbox column — enabling channels is this screen's job.
+- **Channel table**: leftmost column shows row selection checkboxes (for bulk actions); per-row enabled toggle checkbox; title/@username, type (channel/group), member count, last-scanned relative time, configs-found count. Toggling enabled saves immediately (no save button). Header checkbox selects/deselects all currently-visible rows under the active search filter. Sortable by title / last scanned / configs found.
+- **Bulk action bar** (appears above table when rows selected): displays selection count and "Enable selected" / "Disable selected" buttons; hidden when 0 rows selected.
+- Eye goes first to the selection column — enabling channels is this screen's job; bulk actions let users act on many at once.
 
 States:
 - **Empty (first visit, auto-seed running)**: spinner + "Loading your Telegram dialogs…".
@@ -214,7 +215,7 @@ Centered modal: "Backfill history" title, one numeric field **Minutes of history
 
 **S1 Proxies** — everything about the *working set* is zero-click: sub URL copy, live status, the table itself. One click away: filters, sort, row actions (hover-revealed to keep rows dense), Export menu. Deliberately buried: dead/untested/blacklisted proxies (behind the Status filter — the default view is the answer to "what works right now"), column show/hide (Columns ▾), full URI text (hover/QR/copy only — never a visible column, it's noise).
 
-**S2 Channels** — enable/disable and Scan now are zero-click. One click away: Backfill (modal — it needs a parameter), Refresh dialogs. Deliberately buried: nothing hidden; this screen is small. Disabled dialogs are shown (not hidden) so enabling is one click, but the "enabled only" toggle lets power users collapse long dialog lists.
+**S2 Channels** — enable/disable and Scan now are zero-click; the bulk action bar is zero-click when visible (hidden when 0 rows selected). One click away: Backfill (modal — it needs a parameter), Refresh dialogs. Deliberately buried: nothing hidden; this screen is small. Disabled dialogs are shown (not hidden) so enabling is one click, but the "enabled only" toggle lets power users collapse long dialog lists.
 
 **S3 Settings** — deliberately one flat form; no tabs, no advanced-mode disclosure — there are only ~6 knobs and hiding any of them costs more than it saves. Everything one click from sidebar.
 

@@ -63,7 +63,7 @@ Frontend modules under `frontend/src/`:
 | Module | Responsibility | Screen |
 |--------|----------------|--------|
 | `pages/Proxies.tsx` | Table, subscription bar, filters, row actions. | S1 |
-| `pages/Channels.tsx` | Channel table, Scan/Backfill/Refresh actions. | S2 |
+| `pages/Channels.tsx` | Channel table, Scan/Backfill/Refresh actions, row selection state, bulk enable/disable. | S2 |
 | `pages/Settings.tsx` | Settings form. | S3 |
 | `pages/Login.tsx` | 3-step Telegram wizard. | S4 |
 | `components/StatusStrip.tsx` | Global live status (WS-driven). | S1–S3 |
@@ -162,8 +162,9 @@ Serves FR-1, EC-1/2/3, AC-K1. `send-code`→`verify-code`→`verify-password` mi
 | GET | `/api/channels` | — | `200 [{id,username,title,type,member_count,enabled,last_scanned,configs_found}]` | `401 no_session` |
 | POST | `/api/channels/refresh` | — | `200 {added: number, channels: [...]}` | `401 no_session`; `429 flood_wait` |
 | PATCH | `/api/channels/{id}` | `{enabled: bool}` | `200 {id, enabled}` | `401 no_session`; `404 not_found` |
+| PATCH | `/api/channels/bulk` | `{channel_ids: int[], enabled: bool}` | `200 {updated: int[]}` | `401 no_session`; `404 not_found` |
 
-Serves FR-2, FR-24, AC-K2. `refresh` = re-seed dialogs (existing rows/toggles untouched, FR-2).
+Serves FR-2, FR-24, AC-K2. `refresh` = re-seed dialogs (existing rows/toggles untouched, FR-2). `bulk` = batch toggle enabled for N channels in one request (all-or-nothing on any missing id).
 
 ### Scans (S2, M2, F1, F3)
 
@@ -236,7 +237,8 @@ App (router; guards on /api/auth/status)
       │   └─ EmptyStates      (ECg-2 / ECg-3)
       ├─ Channels (S2)
       │   ├─ ChannelActions   (Scan now → POST /api/scan; Backfill → BackfillModal M2; Refresh → POST /api/channels/refresh)
-      │   └─ ChannelTable     (PATCH /api/channels/{id} on toggle)
+      │   ├─ ChannelTable     (PATCH /api/channels/{id} on toggle, selection checkboxes)
+      │   └─ BulkActionBar    (PATCH /api/channels/bulk on Enable/Disable selected)
       └─ Settings (S3)
           └─ SettingsForm     (GET/PUT /api/settings; inline validation VR-3..9)
 ```
