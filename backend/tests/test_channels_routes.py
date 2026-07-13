@@ -245,3 +245,46 @@ def test_upsert_channels_preserves_enabled_on_conflict(db_path: Path) -> None:
         assert row.enabled is True
     finally:
         conn.close()
+
+
+def test_set_channels_enabled_updates_only_given_ids(db_path: Path) -> None:
+    conn = db.open_db(db_path)
+    try:
+        seeds = [
+            repo.ChannelSeed(id=1, username=None, title="One", type="channel", member_count=1),
+            repo.ChannelSeed(id=2, username=None, title="Two", type="channel", member_count=2),
+            repo.ChannelSeed(id=3, username=None, title="Three", type="channel", member_count=3),
+        ]
+        repo.upsert_channels(conn, seeds)
+
+        missing = repo.set_channels_enabled(conn, [1, 2], True)
+
+        assert missing == []
+        rows = {row.id: row.enabled for row in repo.list_channels(conn)}
+        assert rows == {1: True, 2: True, 3: False}
+    finally:
+        conn.close()
+
+
+def test_set_channels_enabled_reports_missing_ids_but_still_updates_real_ones(
+    db_path: Path,
+) -> None:
+    conn = db.open_db(db_path)
+    try:
+        seeds = [
+            repo.ChannelSeed(id=1, username=None, title="One", type="channel", member_count=1),
+            repo.ChannelSeed(id=2, username=None, title="Two", type="channel", member_count=2),
+            repo.ChannelSeed(id=3, username=None, title="Three", type="channel", member_count=3),
+        ]
+        repo.upsert_channels(conn, seeds)
+
+        # One bogus id (9999) mixed with 2 real ones (1, 2) — the real ones
+        # still get updated in this single call; the bogus id comes back in
+        # `missing_ids` for the route to act on (Task 2's contract).
+        missing = repo.set_channels_enabled(conn, [1, 9999, 2], True)
+
+        assert missing == [9999]
+        rows = {row.id: row.enabled for row in repo.list_channels(conn)}
+        assert rows == {1: True, 2: True, 3: False}
+    finally:
+        conn.close()

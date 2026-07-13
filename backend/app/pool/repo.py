@@ -158,11 +158,32 @@ def set_channel_enabled(conn: sqlite3.Connection, channel_id: int, enabled: bool
     Returns whether a row with that id existed, so the route can map a miss
     to `404 not_found` (ARCH §4) without a separate existence SELECT.
     """
-    cur = conn.execute(
-        "UPDATE channels SET enabled = ? WHERE id = ?", (int(enabled), channel_id)
-    )
+    cur = conn.execute("UPDATE channels SET enabled = ? WHERE id = ?", (int(enabled), channel_id))
     conn.commit()
     return cur.rowcount > 0
+
+
+def set_channels_enabled(
+    conn: sqlite3.Connection, channel_ids: Sequence[int], enabled: bool
+) -> list[int]:
+    """Set `channels.enabled` for every id in `channel_ids` in one
+    transaction. Returns the subset of `channel_ids` that didn't exist (so
+    the route can all-or-nothing 404 the batch, same contract as
+    `set_channel_enabled`'s single-row `existed` bool) — ids that DO exist
+    are still updated in this same call even when some don't; the route
+    decides whether to accept that or reject the whole request.
+    """
+    if not channel_ids:
+        return []
+    existing_ids = {row["id"] for row in conn.execute("SELECT id FROM channels").fetchall()}
+    to_update = [cid for cid in channel_ids if cid in existing_ids]
+    if to_update:
+        conn.executemany(
+            "UPDATE channels SET enabled = ? WHERE id = ?",
+            [(int(enabled), cid) for cid in to_update],
+        )
+    conn.commit()
+    return [cid for cid in channel_ids if cid not in existing_ids]
 
 
 def bump_channel_scan_stats(
