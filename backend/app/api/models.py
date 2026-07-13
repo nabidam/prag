@@ -101,6 +101,26 @@ class ChannelPatchResponse(BaseModel):
     enabled: bool
 
 
+class ChannelBulkPatchRequest(BaseModel):
+    """`PATCH /api/channels/bulk` body (ARCH §4 delta, 002-channel-bulk-
+    actions Task 2) — same `enabled` field as `ChannelPatchRequest` plus the
+    target id list.
+    """
+
+    channel_ids: list[int]
+    enabled: bool
+
+
+class ChannelBulkPatchResponse(BaseModel):
+    """`PATCH /api/channels/bulk` response shape (002-channel-bulk-actions
+    Task 2): the ids that were updated. All-or-nothing per the route (any
+    missing id 404s the whole batch), so on success this always equals the
+    request's `channel_ids`.
+    """
+
+    updated: list[int]
+
+
 class ChannelRefreshResponse(BaseModel):
     """`POST /api/channels/refresh` response shape (ARCH §4).
 

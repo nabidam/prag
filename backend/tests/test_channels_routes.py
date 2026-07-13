@@ -171,6 +171,58 @@ def test_patch_unknown_channel_returns_404(
     assert response.json()["error"]["code"] == "not_found"
 
 
+def test_patch_channels_bulk_enables_all_and_get_reflects(
+    client: TestClient, fake_telegram: FakeTelegramService
+) -> None:
+    fake_telegram.dialogs = [_dialog(101, "News Channel"), _dialog(202, "Proxy Group")]
+    client.get("/api/channels")
+
+    response = client.patch(
+        "/api/channels/bulk", json={"channel_ids": [101, 202], "enabled": False}
+    )
+
+    assert response.status_code == 200
+    assert response.json() == {"updated": [101, 202]}
+
+    get_response = client.get("/api/channels")
+    rows = {row["id"]: row["enabled"] for row in get_response.json()}
+    assert rows == {101: False, 202: False}
+
+
+def test_patch_channels_bulk_with_missing_id_returns_404_and_no_half_update(
+    client: TestClient, fake_telegram: FakeTelegramService
+) -> None:
+    fake_telegram.dialogs = [_dialog(101, "News Channel"), _dialog(202, "Proxy Group")]
+    client.get("/api/channels")
+    # Channel 101 starts disabled; confirm the pre-call state before the
+    # rejected batch so we can assert it's untouched afterward.
+    before = {row["id"]: row["enabled"] for row in client.get("/api/channels").json()}
+    assert before[101] is False
+
+    response = client.patch(
+        "/api/channels/bulk", json={"channel_ids": [101, 9999], "enabled": True}
+    )
+
+    assert response.status_code == 404
+    assert response.json()["error"]["code"] == "not_found"
+
+    # All-or-nothing: channel 101 must NOT have been half-updated even
+    # though it's a valid id in the same batch as the missing one.
+    after = {row["id"]: row["enabled"] for row in client.get("/api/channels").json()}
+    assert after == before
+
+
+def test_patch_channels_bulk_without_session_returns_401_no_session(
+    client: TestClient, fake_telegram: FakeTelegramService
+) -> None:
+    fake_telegram.authenticated = False
+
+    response = client.patch("/api/channels/bulk", json={"channel_ids": [1, 2], "enabled": True})
+
+    assert response.status_code == 401
+    assert response.json()["error"]["code"] == "no_session"
+
+
 def test_refresh_adds_new_dialog_and_preserves_existing_enabled(
     client: TestClient, fake_telegram: FakeTelegramService
 ) -> None:

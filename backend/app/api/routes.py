@@ -35,6 +35,8 @@ from app import db
 from app.api.models import (
     AuthStatusResponse,
     BackfillRequest,
+    ChannelBulkPatchRequest,
+    ChannelBulkPatchResponse,
     ChannelPatchRequest,
     ChannelPatchResponse,
     ChannelRefreshResponse,
@@ -245,6 +247,32 @@ async def refresh_channels(request: Request) -> ChannelRefreshResponse:
     added = repo.upsert_channels(conn, [_to_channel_seed(d) for d in dialogs])
     rows = repo.list_channels(conn)
     return ChannelRefreshResponse(added=added, channels=[_to_channel_response(r) for r in rows])
+
+
+@channels_router.patch("/bulk")
+async def patch_channels_bulk(
+    body: ChannelBulkPatchRequest, request: Request
+) -> ChannelBulkPatchResponse:
+    # Registered BEFORE `/{channel_id}` below: Starlette matches path
+    # patterns in registration order on the literal path shape first (int
+    # conversion of `channel_id` only happens after a path match), so
+    # `/bulk` would otherwise be swallowed by `/{channel_id}` and fail as a
+    # bad int rather than ever reaching this handler.
+    await _require_session(request)
+    conn = _db(request)
+    # All-or-nothing (002-channel-bulk-actions Task 2 AC): compute missing
+    # ids BEFORE mutating anything, off the already-existing `list_channels`
+    # read (no new SQL here — ARCH §2 boundary keeps all SQL in
+    # `pool/repo.py`), so a batch with any bad id 404s without touching the
+    # real ones (`set_channels_enabled` itself would still update the valid
+    # ids even when some are missing — that's fine for Task 1's contract,
+    # but this route rejects the whole request before ever calling it).
+    existing_ids = {row.id for row in repo.list_channels(conn)}
+    missing_ids = [cid for cid in body.channel_ids if cid not in existing_ids]
+    if missing_ids:
+        raise ChannelNotFound(missing_ids[0])
+    repo.set_channels_enabled(conn, body.channel_ids, body.enabled)
+    return ChannelBulkPatchResponse(updated=body.channel_ids)
 
 
 @channels_router.patch("/{channel_id}")
