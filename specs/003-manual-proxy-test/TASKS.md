@@ -396,6 +396,25 @@ adapted to S1's dense virtualized table.
 
 **Estimated difficulty:** medium (~110-160 lines across 2 files)
 
+**Status:** DONE — commit `8651d39`. Verification evidence: `npm run build`
+(`tsc -b --noEmit && vite build`) in `frontend/` passes clean. Code review:
+`ProxyTable.tsx` adds a leading `w-touch` selection `<th>`/`<td>` before the
+status column with a header `SelectionCheckbox` (checked/indeterminate
+computed from `props.proxies`, the `sorted` array the page passes) — a
+direct port of 002 `ChannelTable.tsx`'s `SelectionCheckbox` (same
+border/accent/focus-ring tokens, DESIGN.md §5). `Proxies.tsx` adds
+`selectedIds` state (same `Set<number>` pattern as `pinningIds`), an inline
+bulk bar (`role="status"`, `aria-live="polite"`) shown only when
+`selectedIds.size > 0` reading `"{n} selected"` with **Test latency** /
+**Speed test** wired to `useTestProxies({ids: Array.from(selectedIds),
+mode})` and **Deselect all**; `handleToggleSelectAll` sets from `sorted.map`
+(filtered+sorted, not raw `proxies`); `onSuccess` clears `selectedIds`. Test
+buttons are gated behind `canBulkTest = status !== "blacklisted"` so they
+don't render in the Blacklisted status view. Only `ProxyTable.tsx` and
+`Proxies.tsx` modified. Visual states (hover/focus-visible/checked/
+indeterminate) not screenshotted per instructions — deferred to Task 6's
+human demo-gate walkthrough.
+
 ---
 
 ## Task 6 — DEMO GATE: manual test end-to-end walkthrough
