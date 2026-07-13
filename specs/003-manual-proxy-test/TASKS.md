@@ -173,6 +173,21 @@ scan.
 
 **Estimated difficulty:** medium (~90-130 lines incl. tests)
 
+**Status:** DONE — commit `5c0faa9`. Verification evidence: `pytest
+backend/tests/test_scheduler_manual_test.py -q` → 5 passed, exercising all
+four acceptance criteria (latency mode refreshing `latency_ms`/
+`last_tested` on an already-`working` proxy + a `proxy_upsert` observed on
+the event queue; an `untested` proxy flipped to `dead` with `fail_count`
+incremented + a `proxy_remove {id}` observed; `mode="speed"` with
+`speedtest_top_n=0` still invoking stage-c and persisting `speed_kbps`
+[plus a companion test proving latency mode never calls stage-c]; a manual
+test requested while `run_backfill` holds the single-scan lock observed
+still-pending after 50 cooperative yields with `scheduler.state ==
+"backfilling"`, then completing only after the backfill's lock release).
+Full backend suite `pytest -q` in `backend/`: 172 passed (167 baseline + 5
+new), no regressions. `ruff check`/`ruff format --check`/`mypy` clean on
+both files.
+
 ---
 
 ## Task 3 — Backend: `POST /api/proxies/test` route + request model
