@@ -612,7 +612,7 @@ T8 (pure parser) and the T9→T10 engine pair are independent and may be built i
 - **Not doing:** speed as a global sortable metric (backlog); the form UI (T25).
 
 ### T25 — Settings page S3  *(chunk C4, part 2)*
-- **Status:** DONE — `<SHA>`. Verification evidence: Playwright headless run against the built app
+- **Status:** DONE — `d4e327b`. Verification evidence: Playwright headless run against the built app
   (backend serving `frontend/dist`, real dev DB/session) — Save starts disabled, enables on dirty
   edit, blocks + shows inline range hint on an out-of-range `test_workers` (500) and an invalid
   `probe_url`, re-enables once fixed; a valid save shows the confirm toast, persists
