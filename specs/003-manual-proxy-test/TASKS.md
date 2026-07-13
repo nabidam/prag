@@ -260,6 +260,17 @@ missing id, matching `PATCH /api/proxies/{id}`) and scheduling
 
 **Estimated difficulty:** small (~50-70 lines incl. tests)
 
+**Status:** DONE — commit `622f2a1`. Verification evidence: `pytest
+backend/tests/test_manual_test_route.py -q` → 4 passed, exercising all four
+ACs via `TestClient` against a spy `FakeScheduler` on app state (202
+`started` + `run_manual_test` observed invoked with the exact ids+mode; one
+nonexistent id → 404 `not_found` with `run_manual_test.calls == []`
+[never invoked]; `mode:"sideways"` → 400 `invalid_mode`; `is_scanning=True`
+→ 202 `queued` with `run_manual_test` still invoked). Full backend suite
+`pytest -q` in `backend/`: 176 passed (172 baseline + 4 new), no
+regressions. `ruff check`/`ruff format --check`/`mypy` clean on
+`app/api/models.py`, `app/api/routes.py`, and the new test file.
+
 ---
 
 ## Task 4 — Frontend: `useTestProxies` mutation hook
