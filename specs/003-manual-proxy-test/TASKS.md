@@ -76,6 +76,17 @@ regardless of their prior status.
 
 **Estimated difficulty:** small (~40-60 lines incl. tests)
 
+**Status:** DONE — commit `4052daf`. Verification evidence: `pytest
+backend/tests/test_pool_repo.py -q` → 6 passed, exercising both acceptance
+criteria (mixed-status id-set fetch incl. a missing id omitted with no
+raise; `mark_proxy_tested_dead` on an `untested` row observed flipping
+`status='dead'`, `fail_count` 2→3, `last_tested=T`, returning the id; on a
+`blacklisted` row observed returning `None` and leaving `status`
+unchanged). Full backend suite (`pytest -q` in `backend/`) ran before/after:
+52 failed/115 passed baseline (pre-existing, unrelated to this change) vs
+46 failed/121 passed after — the 6 new tests all pass and no other test
+regressed. `ruff check`/`ruff format --check`/`mypy` clean on both files.
+
 ---
 
 ## Task 2 — Backend: `Scheduler.run_manual_test(proxy_ids, mode)`
