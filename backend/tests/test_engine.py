@@ -347,7 +347,7 @@ async def test_speed_test_returns_kbps_for_successful_config(
         test_workers=5,
         connect_timeout_s=2.0,
         probe_timeout_s=2.0,
-        probe_url="http://probe.invalid/speed",
+        speed_url="http://probe.invalid/speed",
     )
 
     assert results == [engine.SpeedResult(identity="id-fast", speed_kbps=2048)]
@@ -371,7 +371,7 @@ async def test_speed_test_returns_none_on_spawn_failure(monkeypatch: pytest.Monk
         test_workers=5,
         connect_timeout_s=2.0,
         probe_timeout_s=2.0,
-        probe_url="http://probe.invalid/speed",
+        speed_url="http://probe.invalid/speed",
     )
 
     assert results == [engine.SpeedResult(identity="id-spawn-fail", speed_kbps=None)]
@@ -389,7 +389,7 @@ async def test_speed_test_returns_none_on_timeout(monkeypatch: pytest.MonkeyPatc
         test_workers=5,
         connect_timeout_s=0.05,
         probe_timeout_s=0.05,
-        probe_url="http://probe.invalid/speed",
+        speed_url="http://probe.invalid/speed",
     )
 
     assert results == [engine.SpeedResult(identity="id-hang", speed_kbps=None)]
@@ -412,7 +412,7 @@ async def test_speed_test_returns_none_on_http_error(monkeypatch: pytest.MonkeyP
         test_workers=5,
         connect_timeout_s=2.0,
         probe_timeout_s=2.0,
-        probe_url="http://probe.invalid/speed",
+        speed_url="http://probe.invalid/speed",
     )
 
     assert results == [engine.SpeedResult(identity="id-http-fail", speed_kbps=None)]
@@ -447,13 +447,57 @@ async def test_speed_test_bounded_concurrency_never_exceeds_test_workers(
         test_workers=test_workers,
         connect_timeout_s=2.0,
         probe_timeout_s=2.0,
-        probe_url="http://probe.invalid/speed",
+        speed_url="http://probe.invalid/speed",
     )
 
     assert len(results) == 6
     assert all(r.speed_kbps == 500 for r in results)
     assert max_in_flight[0] == test_workers
     assert in_flight[0] == 0
+
+
+def _build_fake_httpx_client(body: bytes) -> type:
+    """A stand-in for `httpx.AsyncClient` whose `.get` returns a response
+    with a fixed `content` body — lets us drive `_measure_speed_via_socks`'s
+    kbps math without a real socks proxy or network.
+    """
+
+    class _Resp:
+        content = body
+
+        def raise_for_status(self) -> None:
+            return None
+
+    class _FakeClient:
+        def __init__(self, *args: object, **kwargs: object) -> None:
+            pass
+
+        async def __aenter__(self) -> _FakeClient:
+            return self
+
+        async def __aexit__(self, *args: object) -> bool:
+            return False
+
+        async def get(self, url: str) -> _Resp:
+            return _Resp()
+
+    return _FakeClient
+
+
+async def test_measure_speed_is_zero_for_empty_body_and_positive_for_a_real_payload(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Regression: the speed test used to download the latency `probe_url`
+    # (https://www.gstatic.com/generate_204 — 204 No Content, empty body),
+    # so every working proxy measured 0 kbps. kbps must be driven by the
+    # downloaded body size: an empty body → 0, a real payload → > 0.
+    monkeypatch.setattr(engine.httpx, "AsyncClient", _build_fake_httpx_client(b""))
+    empty = await engine._measure_speed_via_socks(1080, "http://speed.invalid/empty", 5.0)
+    assert empty == 0
+
+    monkeypatch.setattr(engine.httpx, "AsyncClient", _build_fake_httpx_client(b"x" * 1_000_000))
+    sized = await engine._measure_speed_via_socks(1080, "http://speed.invalid/10mb", 5.0)
+    assert sized > 0
 
 
 def test_speed_result_is_frozen_dataclass() -> None:

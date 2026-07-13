@@ -77,9 +77,7 @@ def _proxy_count(conn: sqlite3.Connection) -> int:
 
 
 def _configs_found(conn: sqlite3.Connection, channel_id: int) -> int:
-    row = conn.execute(
-        "SELECT configs_found FROM channels WHERE id = ?", (channel_id,)
-    ).fetchone()
+    row = conn.execute("SELECT configs_found FROM channels WHERE id = ?", (channel_id,)).fetchone()
     return int(row["configs_found"])
 
 
@@ -605,7 +603,7 @@ def _speed_kbps_500_fake_speed_test_configs(
         test_workers: int,
         connect_timeout_s: float,
         probe_timeout_s: float,
-        probe_url: str,
+        speed_url: str,
     ) -> list[EngineSpeedResult]:
         identities = [cfg.identity for cfg in configs]  # type: ignore[attr-defined]
         calls.append(identities)

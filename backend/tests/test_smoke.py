@@ -25,6 +25,7 @@ EXPECTED_SETTINGS_KEYS = {
     "connect_timeout_s",
     "probe_timeout_s",
     "probe_url",
+    "speed_url",
     "speedtest_top_n",
     "live_forward_started_at",
 }
@@ -39,13 +40,13 @@ def test_fresh_start_creates_all_arch_tables(db_conn: sqlite3.Connection) -> Non
     assert EXPECTED_TABLES.issubset(_table_names(db_conn))
 
 
-def test_fresh_start_seeds_exactly_seven_settings_keys(db_conn: sqlite3.Connection) -> None:
+def test_fresh_start_seeds_exactly_eight_settings_keys(db_conn: sqlite3.Connection) -> None:
     settings = repo.get_all_settings(db_conn)
     assert set(settings.keys()) == EXPECTED_SETTINGS_KEYS
-    assert len(settings) == 7
+    assert len(settings) == 8
 
 
-def test_restart_is_idempotent_and_keeps_seed_count_at_seven(db_path: Path) -> None:
+def test_restart_is_idempotent_and_keeps_seed_count_at_eight(db_path: Path) -> None:
     conn1 = db.open_db(db_path)
     first = repo.get_all_settings(conn1)
     conn1.close()
@@ -54,7 +55,7 @@ def test_restart_is_idempotent_and_keeps_seed_count_at_seven(db_path: Path) -> N
     conn2 = db.open_db(db_path)
     try:
         second = repo.get_all_settings(conn2)
-        assert len(second) == 7
+        assert len(second) == 8
         assert second == first  # no rows duplicated, no values overwritten
     finally:
         conn2.close()

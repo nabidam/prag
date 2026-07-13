@@ -95,6 +95,7 @@ _FIELD_TO_CODE = {
     "connect_timeout_s": "invalid_connect_timeout_s",
     "probe_timeout_s": "invalid_probe_timeout_s",
     "probe_url": "invalid_probe_url",
+    "speed_url": "invalid_speed_url",
     "speedtest_top_n": "invalid_speedtest_top_n",
     # T26 (VR-8): POST /api/backfill's `minutes` field, ARCH §4 `400
     # invalid_minutes`, same one-code-per-field shape as the settings
@@ -521,6 +522,7 @@ def _to_settings_response(values: dict[str, str]) -> SettingsResponse:
         connect_timeout_s=int(values["connect_timeout_s"]),
         probe_timeout_s=int(values["probe_timeout_s"]),
         probe_url=values["probe_url"],
+        speed_url=values["speed_url"],
         speedtest_top_n=int(values["speedtest_top_n"]),
     )
 
@@ -555,6 +557,7 @@ async def put_settings(body: SettingsRequest, request: Request) -> SettingsRespo
             "connect_timeout_s": str(body.connect_timeout_s),
             "probe_timeout_s": str(body.probe_timeout_s),
             "probe_url": body.probe_url,
+            "speed_url": body.speed_url,
             "speedtest_top_n": str(body.speedtest_top_n),
         },
     )

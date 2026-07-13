@@ -555,6 +555,7 @@ export interface Settings {
   connect_timeout_s: number;
   probe_timeout_s: number;
   probe_url: string;
+  speed_url: string;
   speedtest_top_n: number;
 }
 

@@ -381,7 +381,7 @@ class Scheduler:
             test_workers=int(settings["test_workers"]),
             connect_timeout_s=float(settings["connect_timeout_s"]),
             probe_timeout_s=float(settings["probe_timeout_s"]),
-            probe_url=settings["probe_url"],
+            speed_url=settings["speed_url"],
         )
         return {r.identity: r.speed_kbps for r in speed_results if r.speed_kbps is not None}
 
@@ -1186,7 +1186,7 @@ class Scheduler:
                     test_workers=test_workers,
                     connect_timeout_s=connect_timeout_s,
                     probe_timeout_s=probe_timeout_s,
-                    probe_url=probe_url,
+                    speed_url=settings["speed_url"],
                 )
                 speed_by_identity = {
                     result.identity: result.speed_kbps

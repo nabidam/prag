@@ -24,13 +24,16 @@ _DEFAULT_SETTINGS: dict[str, str] = {
     "connect_timeout_s": "5",
     "probe_timeout_s": "10",
     "probe_url": "https://www.gstatic.com/generate_204",
+    # Stage-c download target — a real sized payload, NOT the empty-body
+    # latency probe_url (204 No Content) which would always measure 0 kbps.
+    "speed_url": "https://speed.cloudflare.com/__down?bytes=10000000",
     "speedtest_top_n": "10",
     "live_forward_started_at": str(int(time.time())),
 }
 
 
 def seed_default_settings(conn: sqlite3.Connection) -> None:
-    """Insert the 7 default settings rows if absent. Idempotent."""
+    """Insert the 8 default settings rows if absent. Idempotent."""
     conn.executemany(
         "INSERT OR IGNORE INTO settings (key, value) VALUES (?, ?)",
         list(_DEFAULT_SETTINGS.items()),

@@ -28,6 +28,7 @@ const DEFAULTS: Settings = {
   connect_timeout_s: 5,
   probe_timeout_s: 10,
   probe_url: "https://www.gstatic.com/generate_204",
+  speed_url: "https://speed.cloudflare.com/__down?bytes=10000000",
   speedtest_top_n: 10,
 };
 
@@ -42,6 +43,7 @@ function toFormValues(settings: Settings): FormValues {
     connect_timeout_s: String(settings.connect_timeout_s),
     probe_timeout_s: String(settings.probe_timeout_s),
     probe_url: settings.probe_url,
+    speed_url: settings.speed_url,
     speedtest_top_n: String(settings.speedtest_top_n),
   };
 }
@@ -54,7 +56,7 @@ function validateField(key: FieldKey, raw: string): string | undefined {
   const trimmed = raw.trim();
   if (trimmed.length === 0) return "Required";
 
-  if (key === "probe_url") {
+  if (key === "probe_url" || key === "speed_url") {
     let url: URL;
     try {
       url = new URL(trimmed);
@@ -92,6 +94,7 @@ function toPayload(values: FormValues): Settings {
     connect_timeout_s: Number(values.connect_timeout_s),
     probe_timeout_s: Number(values.probe_timeout_s),
     probe_url: values.probe_url.trim(),
+    speed_url: values.speed_url.trim(),
     speedtest_top_n: Number(values.speedtest_top_n),
   };
 }
@@ -113,6 +116,7 @@ const TESTING_FIELDS: FieldSpec[] = [
   { key: "connect_timeout_s", label: "Connect timeout (s)", hint: "≥ 1", type: "number", inputMode: "numeric" },
   { key: "probe_timeout_s", label: "Probe timeout (s)", hint: "≥ 1", type: "number", inputMode: "numeric" },
   { key: "probe_url", label: "Probe URL", hint: "http(s) URL", type: "url" },
+  { key: "speed_url", label: "Speed-test URL", hint: "http(s) URL, sized download", type: "url" },
   { key: "speedtest_top_n", label: "Speed-test top N", hint: "≥ 0, 0 disables", type: "number", inputMode: "numeric" },
 ];
 

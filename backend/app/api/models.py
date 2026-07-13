@@ -243,6 +243,7 @@ class SettingsResponse(BaseModel):
     connect_timeout_s: int
     probe_timeout_s: int
     probe_url: str
+    speed_url: str
     speedtest_top_n: int
 
 
@@ -258,6 +259,7 @@ class SettingsRequest(BaseModel):
     connect_timeout_s: int
     probe_timeout_s: int
     probe_url: str
+    speed_url: str
     speedtest_top_n: int
 
     @field_validator("scan_interval_min")
@@ -284,10 +286,11 @@ class SettingsRequest(BaseModel):
             raise ValueError("must be >= 1 second")
         return value
 
-    @field_validator("probe_url")
+    @field_validator("probe_url", "speed_url")
     @classmethod
     def _validate_probe_url(cls, value: str) -> str:
-        # VR-6: valid absolute http(s) URL.
+        # VR-6: valid absolute http(s) URL (probe_url + speed_url share the
+        # same rule — both are proxied http(s) GET targets).
         parsed = urlparse(value)
         if parsed.scheme not in ("http", "https") or not parsed.netloc:
             raise ValueError("must be a valid absolute http(s) URL")

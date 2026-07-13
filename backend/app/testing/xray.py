@@ -139,9 +139,7 @@ def _render_trojan(cfg: ParsedConfig) -> dict[str, Any]:
     return {
         "tag": "proxy",
         "protocol": "trojan",
-        "settings": {
-            "servers": [{"address": cfg.address, "port": cfg.port, "password": cfg.auth}]
-        },
+        "settings": {"servers": [{"address": cfg.address, "port": cfg.port, "password": cfg.auth}]},
         "streamSettings": _render_stream_settings(cfg),
     }
 

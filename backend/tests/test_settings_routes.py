@@ -24,6 +24,7 @@ _DEFAULT_SETTINGS_BODY = {
     "connect_timeout_s": 5,
     "probe_timeout_s": 10,
     "probe_url": "https://www.gstatic.com/generate_204",
+    "speed_url": "https://speed.cloudflare.com/__down?bytes=10000000",
     "speedtest_top_n": 10,
 }
 
@@ -42,7 +43,7 @@ def client(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[TestClie
 # --- GET /api/settings -------------------------------------------------
 
 
-def test_get_settings_returns_the_6_seeded_defaults(client: TestClient) -> None:
+def test_get_settings_returns_the_seeded_defaults(client: TestClient) -> None:
     response = client.get("/api/settings")
 
     assert response.status_code == 200

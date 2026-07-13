@@ -303,12 +303,16 @@ async def speed_test_configs(
     test_workers: int,
     connect_timeout_s: float,
     probe_timeout_s: float,
-    probe_url: str,
+    speed_url: str,
 ) -> list[SpeedResult]:
     """Stage-c (FR-17, VR-7): speed-test a batch of configs (the caller has
     already narrowed this to the top-N lowest-latency `working` configs
     from a `test_configs` run). Bounded by `test_workers`, same as stage-a/
     b, so a large top-N never exceeds the configured concurrency (NFR-7).
+
+    `speed_url` is a dedicated download target with a real payload body —
+    NOT the latency `probe_url`, which is a 204-No-Content connectivity
+    endpoint (empty body) that would always measure 0 kbps.
     """
     semaphore = asyncio.Semaphore(test_workers)
 
@@ -319,7 +323,7 @@ async def speed_test_configs(
                 xray_bin=xray_bin,
                 connect_timeout_s=connect_timeout_s,
                 probe_timeout_s=probe_timeout_s,
-                probe_url=probe_url,
+                speed_url=speed_url,
             )
 
     return list(await asyncio.gather(*(_bounded(cfg) for cfg in configs)))
@@ -331,7 +335,7 @@ async def _speed_test_one_config_safe(
     xray_bin: Path,
     connect_timeout_s: float,
     probe_timeout_s: float,
-    probe_url: str,
+    speed_url: str,
 ) -> SpeedResult:
     """Run one config's stage-c under the same total-budget deadline
     stage-a/b uses, converting every expected-and-unexpected failure into
@@ -342,7 +346,7 @@ async def _speed_test_one_config_safe(
     try:
         async with run_xray(cfg, xray_bin, ready_timeout_s=connect_timeout_s) as runner:
             speed_kbps = await asyncio.wait_for(
-                _measure_speed_via_socks(runner.port, probe_url, probe_timeout_s),
+                _measure_speed_via_socks(runner.port, speed_url, probe_timeout_s),
                 timeout=total_timeout_s,
             )
     except XraySpawnError as exc:
@@ -368,17 +372,19 @@ async def _speed_test_one_config_safe(
     return SpeedResult(identity=cfg.identity, speed_kbps=speed_kbps)
 
 
-async def _measure_speed_via_socks(socks_port: int, probe_url: str, timeout_s: float) -> int:
-    """Download `probe_url`'s full response body through the local socks5
+async def _measure_speed_via_socks(socks_port: int, speed_url: str, timeout_s: float) -> int:
+    """Download `speed_url`'s full response body through the local socks5
     proxy on `socks_port`, timing the whole request, and convert to kbps
-    (kilobits/sec = bytes * 8 / 1000 / elapsed_seconds). Raises
-    `httpx.HTTPError` on a non-2xx/connect/read failure — caller maps that
-    to `speed_kbps=None` like every other stage-c failure mode.
+    (kilobits/sec = bytes * 8 / 1000 / elapsed_seconds). `speed_url` must
+    return a real payload body (e.g. a sized download endpoint) — an
+    empty-body URL yields 0 kbps. Raises `httpx.HTTPError` on a
+    non-2xx/connect/read failure — caller maps that to `speed_kbps=None`
+    like every other stage-c failure mode.
     """
     proxy_url = f"socks5://127.0.0.1:{socks_port}"
     async with httpx.AsyncClient(proxy=proxy_url, timeout=timeout_s) as client:
         start = time.monotonic()
-        response = await client.get(probe_url)
+        response = await client.get(speed_url)
         response.raise_for_status()
         elapsed_s = max(time.monotonic() - start, 1e-6)
     total_bytes = len(response.content)

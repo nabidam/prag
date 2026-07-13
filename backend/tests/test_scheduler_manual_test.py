@@ -170,7 +170,7 @@ def _fake_speed_test_configs(monkeypatch: pytest.MonkeyPatch, kbps: int) -> list
         test_workers: int,
         connect_timeout_s: float,
         probe_timeout_s: float,
-        probe_url: str,
+        speed_url: str,
     ) -> list[EngineSpeedResult]:
         identities = [cfg.identity for cfg in configs]  # type: ignore[attr-defined]
         calls.append(identities)
