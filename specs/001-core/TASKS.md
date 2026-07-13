@@ -718,6 +718,9 @@ T8 (pure parser) and the T9→T10 engine pair are independent and may be built i
 - **Not doing:** nothing new in the scan pipeline.
 
 ### T28 — Packaging (Docker)  *(chunk C6)*
+- **Status:** DONE
+- **Verification evidence:** `docker compose build` (with sandbox proxy args for outbound net) then `docker run` with volumes bind-mounted: root `/` returns `200`, `GET /api/auth/status` returns `{"authenticated":false}`, `data/app.db(-wal/-shm)` created on the host volume, `assets/xray-core` inside the container runs (`xray version` → `Xray 26.3.27`), `assets/GeoLite2-Country.mmdb` ships as an empty placeholder when no `MAXMIND_LICENSE_KEY` is supplied (geo lookups degrade to neutral flag per EC-10, not a crash). `docker restart` → container comes back `Up`, `app.db` still present, `/` still `200`. Full backend suite: `pytest -q` → 156 passed.
+- **Note (asset acquisition, internal ambiguity resolved):** `xray-core` and `GeoLite2-Country.mmdb` are fetched at Docker *build* time (pinned Xray release; MaxMind via an operator-supplied `MAXMIND_LICENSE_KEY`) rather than committed to git — a 30MB+ binary and a MaxMind-EULA-restricted db don't belong in source control, and this mirrors the existing `TELEGRAM_API_ID/HASH` "bring your own credential" pattern. Functionally equivalent to vendoring (both still end up baked into the image), so treated as internal/non-user-visible per the ambiguity rule. Consequence for GATE 3 walkthrough: real country flags (AC-V2) only render if `MAXMIND_LICENSE_KEY` was set before `docker compose build`; without it the app runs fine but every row shows the neutral geo-miss flag (documented in README.md).
 - **Objective:** A single-service Docker image with xray-core + GeoLite2 baked in and the frontend
   built and served by the backend; compose with volumes and LAN-bind option; README + ignores.
 - **Inputs:** ARCH §8/§9, NFR-3/8, FILE_STRUCTURE root files.

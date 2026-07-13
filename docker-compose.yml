@@ -1,0 +1,28 @@
+services:
+  app:
+    build:
+      context: .
+      args:
+        MAXMIND_LICENSE_KEY: ${MAXMIND_LICENSE_KEY:-}
+    image: prag:latest
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      # Container-internal values (ARCHITECTURE.md §8) — override whatever
+      # .env sets for non-Docker local dev. BIND_HOST here is the
+      # container's own listen address, which must stay 0.0.0.0 (Docker's
+      # port publishing can't reach a process bound to 127.0.0.1 inside the
+      # container); the *host*-facing BIND_HOST (127.0.0.1 vs a LAN IP,
+      # NFR-3) is applied below in `ports`, not here.
+      BIND_HOST: 0.0.0.0
+      PORT: 8000
+      DB_PATH: /app/data/app.db
+      SESSION_PATH: /app/secrets/session.session
+      XRAY_BIN: /app/assets/xray-core
+      GEOLITE_DB: /app/assets/GeoLite2-Country.mmdb
+    ports:
+      - "${BIND_HOST:-127.0.0.1}:${PORT:-8000}:8000"
+    volumes:
+      - ./data:/app/data
+      - ./secrets:/app/secrets
