@@ -47,6 +47,7 @@ from app.api.models import (
     ProxyPatchRequest,
     ProxyPatchResponse,
     ProxyResponse,
+    ProxyTestRequest,
     ScanStartResponse,
     ScanStatusResponse,
     SettingsRequest,
@@ -99,6 +100,9 @@ _FIELD_TO_CODE = {
     # invalid_minutes`, same one-code-per-field shape as the settings
     # entries above.
     "minutes": "invalid_minutes",
+    # Task 3 (003-manual-proxy-test): POST /api/proxies/test's `mode` field,
+    # same one-code-per-field shape as the entries above.
+    "mode": "invalid_mode",
 }
 
 
@@ -470,6 +474,30 @@ async def patch_proxy(
         raise ProxyNotFound(proxy_id)
     pinned, status = result
     return ProxyPatchResponse(id=proxy_id, pinned=pinned, status=status)
+
+
+@scan_router.post("/proxies/test", status_code=202)
+async def start_manual_test(body: ProxyTestRequest, request: Request) -> ScanStartResponse:
+    """`POST /api/proxies/test` (003-manual-proxy-test Task 3) — a scoped
+    revalidation over `body.proxy_ids`. All-or-nothing: any id not present
+    in `proxies` 404s the WHOLE batch (`ProxyNotFound`, same shape `PATCH
+    /api/proxies/{id}` uses) BEFORE `run_manual_test` is ever scheduled — no
+    partial test. Same race-free `is_scanning`-snapshot-before-fire shape as
+    `start_scan`/`start_backfill` above; `Scheduler.run_manual_test` shares
+    `run_backfill`'s blocking-lock queue behavior (ARCH/SPEC 003 design
+    spine), so "queued" here genuinely runs once the in-flight scan/backfill
+    releases the lock.
+    """
+    conn = _db(request)
+    scheduler = _scheduler(request)
+    rows = repo.list_proxies_by_ids(conn, body.proxy_ids)
+    found = {row.id for row in rows}
+    missing = [proxy_id for proxy_id in body.proxy_ids if proxy_id not in found]
+    if missing:
+        raise ProxyNotFound(missing[0])
+    already_scanning = scheduler.is_scanning
+    _fire_and_forget(request, scheduler.run_manual_test(body.proxy_ids, body.mode))
+    return ScanStartResponse(status="queued" if already_scanning else "started")
 
 
 @scan_router.get("/export")

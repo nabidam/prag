@@ -223,6 +223,18 @@ class ProxyPatchRequest(BaseModel):
     status: Literal["blacklisted", "untested"] | None = None
 
 
+class ProxyTestRequest(BaseModel):
+    """`POST /api/proxies/test` body (003-manual-proxy-test Task 3):
+    `{proxy_ids: int[], mode: "latency"|"speed"}`. `mode` is a `Literal` (not
+    a free string) so anything else fails Pydantic validation and maps to
+    `400 invalid_mode` via `routes.py`'s `_FIELD_TO_CODE`, before the route
+    ever touches the id batch or the scheduler.
+    """
+
+    proxy_ids: list[int]
+    mode: Literal["latency", "speed"]
+
+
 class SettingsResponse(BaseModel):
     """`GET`/`PUT /api/settings` response shape (ARCH §4: "the 6 knobs")."""
 
