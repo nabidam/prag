@@ -678,6 +678,25 @@ T8 (pure parser) and the T9→T10 engine pair are independent and may be built i
 - **Not doing:** FloodWait/session-expiry recovery (T27).
 
 ### T27 — FloodWait & session-expiry recovery + phone prefill  *(chunk C5, part 2)*
+- **Status:** DONE — `7e235c8`. Verification evidence: backend suite 156 passed (up from
+  151 — 5 new tests: `iter_history` auto-resumes a faked `FloodWaitError` (publishes
+  `flood_wait` with `retry_after`, sleeps via a patched `asyncio.sleep`, retries, clears
+  `flood_wait_until`), sets `flood_wait_until` during the sleep, publishes `session_expired`
+  exactly once across two `AuthKeyError`/`AuthKeyUnregisteredError` channel reads (debounced),
+  and re-publishes after a simulated fresh login resets the debounce flag; plus
+  `GET /api/auth/status` returns the remembered phone while unauthenticated after a prior
+  login); `mypy`/`ruff` clean. Live Playwright run against the real running app (real dev
+  DB/session, backend on :8000 serving the built frontend): S1/S2/S3 all load with zero
+  console errors (confirming the new AppShell banners + Login prefill wiring don't regress the
+  authenticated happy path); a synthetic `session_expired` WS frame (injected via a WebSocket
+  constructor proxy in the real browser tab, no real Telegram session touched) renders the
+  danger-muted "Telegram session expired — scanning is paused. Re-login" banner, and clicking
+  Re-login invalidates auth status without crashing; a synthetic `flood_wait` frame
+  (`retry_after: 3`) renders the warning-muted "Telegram rate limit — retrying in 3s" banner,
+  which ticks down and auto-hides once elapsed, matching EC-4's "auto-resumes when it
+  elapses". Real FloodWait/session-invalidation was deliberately NOT forced against the live
+  Telegram credentials (destructive/unsafe) — covered by the deterministic backend tests
+  above instead.
 - **Objective:** Resilience UX: `flood_wait` and `session_expired` WS events with their banners
   (auto-resume / pause + re-login), pool + `/sub` keep serving, and phone prefill on relogin.
 - **Inputs:** ARCH §4 (WS events), §7 (Telegram errors), EC-4/5, FR-6, F5, AC-V7 (recovery half).
