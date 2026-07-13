@@ -354,9 +354,11 @@ async def scan_status(request: Request) -> ScanStatusResponse:
     progress; no SQL, no session requirement (ARCH §4 lists no errors for
     this endpoint). `next_scan_at` now reflects the scheduler's real
     periodic schedule (T17 — the StatusStrip derives its countdown from
-    it). `flood_wait_until` (in-scan FloodWait surfacing, a later chunk)
-    stays always `None` for now — see `ScanStatusResponse` for why it's
-    still always included rather than omitted.
+    it). `flood_wait_until` (T27, EC-4) reads the telegram service's own
+    in-memory deadline — set while an `iter_history` FloodWait sleep is in
+    progress, `None` otherwise — so a freshly (re)connected client can
+    reconstruct the S2 banner countdown via this REST fallback even if it
+    missed the transient `flood_wait` WS event.
     """
     scheduler = _scheduler(request)
     return ScanStatusResponse(
@@ -365,7 +367,7 @@ async def scan_status(request: Request) -> ScanStatusResponse:
         tested=scheduler.tested,
         total=scheduler.total,
         next_scan_at=scheduler.next_scan_at,
-        flood_wait_until=None,
+        flood_wait_until=_telegram(request).flood_wait_until,
     )
 
 

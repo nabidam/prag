@@ -106,6 +106,22 @@ def test_status_returns_true_with_phone_after_login(
     assert response.json() == {"authenticated": True, "phone": "+15551234567"}
 
 
+def test_status_returns_phone_when_unauthenticated_after_a_prior_login(
+    client: TestClient, fake_telegram: FakeTelegramService
+) -> None:
+    """T27, F5: a mid-session `session_expired` flips `authenticated` back
+    to `False` without clearing the remembered phone (only `logout()`
+    does) — `status()` still surfaces it so S4's Re-login step can
+    prefill the phone field.
+    """
+    fake_telegram.phone = "+15551234567"
+
+    response = client.get("/api/auth/status")
+
+    assert response.status_code == 200
+    assert response.json() == {"authenticated": False, "phone": "+15551234567"}
+
+
 def test_send_code_returns_200_step_code(client: TestClient) -> None:
     response = client.post("/api/auth/send-code", json={"phone": "+15551234567"})
     assert response.status_code == 200

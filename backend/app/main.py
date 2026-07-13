@@ -25,7 +25,10 @@ file list, see TASKS.md T17): the periodic scan loop is launched here as a
 tracked background `asyncio.Task` (strong ref on `app.state`, cancelled
 cleanly in this function's `finally`), and the scheduler's live-forward
 callback is registered on the telegram service so new Telegram messages
-get ingested without a manual scan.
+get ingested without a manual scan. T27 threads the same `EventHub` into
+`TelegramService` too (another authorized deviation, see TASKS.md T27) —
+`events` now has to be constructed before `TelegramService` rather than
+before just the `Scheduler`.
 """
 
 from __future__ import annotations
@@ -69,14 +72,15 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     conn = await asyncio.to_thread(db.open_db, settings.db_path)
     app.state.db = conn
     logger.info("database ready at %s", settings.db_path)
-    telegram_service = TelegramService(settings)
-    app.state.telegram = telegram_service
     # One `EventHub` per process (ARCH §2 "own state" for the events row —
     # a single instance, reachable via app state, never a module-level
-    # singleton), constructed before the `Scheduler` so it can be threaded
-    # in below.
+    # singleton), constructed before `TelegramService`/`Scheduler` so it can
+    # be threaded into both below (T27: `TelegramService` now publishes
+    # `flood_wait`/`session_expired` itself, ARCH §7).
     events = EventHub()
     app.state.events = events
+    telegram_service = TelegramService(settings, events=events)
+    app.state.telegram = telegram_service
     # Constructing `Scheduler` never touches the network/DB either (same
     # lazy-construction principle as `TelegramService` above) — it just
     # holds the references it needs until `run_scan()` is actually called.

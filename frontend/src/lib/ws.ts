@@ -50,15 +50,33 @@ interface WsFrame {
 }
 
 /** `status` frame payload (ARCH §4): `{state, channel?, tested, total,
- * next_scan_at}`. `flood_wait_until` isn't part of this event (T27 scope)
- * so it's preserved from whatever's already cached rather than clobbered
- * with `undefined`. */
+ * next_scan_at}`. `flood_wait_until` isn't part of this event — it's
+ * preserved from whatever's already cached rather than clobbered with
+ * `undefined` (the separate `flood_wait` frame below is what updates it). */
 interface StatusPayload {
   state: ScanStatus["state"];
   channel?: number | null;
   tested: number;
   total: number;
   next_scan_at: number | null;
+}
+
+/** `flood_wait` frame payload (ARCH §4, T27): `{retry_after}` — seconds
+ * from now, not an absolute deadline, so it's converted to the same
+ * absolute-unix-seconds shape `GET /api/scan/status`'s `flood_wait_until`
+ * already uses (EC-4's "a freshly reconnected client reconstructs the
+ * countdown from `scan/status.flood_wait_until`" only works if both paths
+ * write the same field the same way). */
+interface FloodWaitPayload {
+  retry_after: number;
+}
+
+function applyFloodWaitFrame(queryClient: QueryClient, payload: unknown): void {
+  const { retry_after } = payload as FloodWaitPayload;
+  const until = Math.floor(Date.now() / 1000) + retry_after;
+  queryClient.setQueryData<ScanStatus>(SCAN_STATUS_KEY, (previous) =>
+    previous ? { ...previous, flood_wait_until: until } : previous,
+  );
 }
 
 function applyStatusFrame(queryClient: QueryClient, payload: unknown): void {
@@ -93,9 +111,18 @@ function applyProxyRemoveFrame(queryClient: QueryClient, payload: unknown): void
 /** Dispatches one decoded frame into the query cache. Best-effort: an
  * unrecognized/malformed frame is ignored, never thrown (CONVENTIONS.md /
  * ARCH §7 "never throws in a component" extends to this dispatcher, which
- * every component's live-ness depends on staying alive). `session_expired`
- * and `flood_wait` are real T15 event types with no handler yet — T27 adds
- * them; unknown types (including those two, for now) are no-ops here.
+ * every component's live-ness depends on staying alive).
+ *
+ * `session_expired`/`flood_wait` (T27) don't have a TanStack Query cache
+ * entry of their own to write into the way `status`/`proxy_upsert`/
+ * `proxy_remove` do — `flood_wait` merges into the existing `scan/status`
+ * cache entry (`applyFloodWaitFrame` above); `session_expired` has no REST
+ * counterpart at all (ARCH §4's WS table lists no matching GET), so it
+ * flips the module-level `sessionExpired` flag below instead, read via
+ * `useSessionExpired()`. Both are an authorized deviation from this file's
+ * "frozen" status in earlier tasks' docstrings — Banner.tsx (T27's own
+ * file list) can't dispatch these itself (CONVENTIONS.md: "WS events
+ * dispatched from lib/ws.ts, never opened in a component").
  */
 function applyFrame(queryClient: QueryClient, frame: WsFrame): void {
   switch (frame.type) {
@@ -107,6 +134,12 @@ function applyFrame(queryClient: QueryClient, frame: WsFrame): void {
       return;
     case "proxy_remove":
       applyProxyRemoveFrame(queryClient, frame.payload);
+      return;
+    case "flood_wait":
+      applyFloodWaitFrame(queryClient, frame.payload);
+      return;
+    case "session_expired":
+      setSessionExpired(true);
       return;
     default:
       return;
@@ -133,6 +166,14 @@ let reconnectDelayMs = RECONNECT_BASE_MS;
 let refCount = 0;
 let connected = false;
 let activeQueryClient: QueryClient | null = null;
+// T27: latched true by a `session_expired` WS frame, cleared by
+// `clearSessionExpired()` (called from AppShell on mount — a fresh mount
+// only happens once the app is authenticated again, either on first load
+// or right after a successful S4 re-login redirect). Shares the
+// `connected` flag's listener set below rather than a second one: both are
+// tiny, rarely-changing booleans read by the same handful of components,
+// so one subscription list is simpler than two.
+let sessionExpired = false;
 
 const listeners = new Set<() => void>();
 
@@ -146,6 +187,12 @@ function setConnected(next: boolean): void {
   notifyListeners();
 }
 
+function setSessionExpired(next: boolean): void {
+  if (sessionExpired === next) return;
+  sessionExpired = next;
+  notifyListeners();
+}
+
 function subscribe(listener: () => void): () => void {
   listeners.add(listener);
   return () => {
@@ -155,6 +202,10 @@ function subscribe(listener: () => void): () => void {
 
 function getSnapshot(): boolean {
   return connected;
+}
+
+function getSessionExpiredSnapshot(): boolean {
+  return sessionExpired;
 }
 
 function scheduleReconnect(): void {
@@ -247,4 +298,21 @@ export function useLiveUpdates(): { connected: boolean } {
  * without risking a second socket. */
 export function useConnectionStatus(): boolean {
   return useSyncExternalStore(subscribe, getSnapshot);
+}
+
+/** True once a `session_expired` WS frame has landed, until
+ * `clearSessionExpired()` resets it (T27, F5/EC-5) — read by
+ * `Banner.tsx`'s `SessionExpiredBanner`. */
+export function useSessionExpired(): boolean {
+  return useSyncExternalStore(subscribe, getSessionExpiredSnapshot);
+}
+
+/** Resets the `session_expired` flag — called once from AppShell's mount
+ * effect (T27): a fresh AppShell mount only happens once the app is
+ * authenticated again (first load, or right after a successful S4
+ * re-login redirect), so that's the right moment to clear a stale flag
+ * from a previous session without needing a dedicated "cleared" WS event
+ * (ARCH §4's WS table has none). */
+export function clearSessionExpired(): void {
+  setSessionExpired(false);
 }

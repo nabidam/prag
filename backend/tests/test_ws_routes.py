@@ -68,6 +68,9 @@ class FakeTelegramService:
     def __init__(self) -> None:
         self.authenticated = True
         self.history: dict[int, list[str]] = {}
+        # T27: `GET /api/scan/status` now reads this straight off the
+        # telegram service (see `api/routes.py::scan_status`).
+        self.flood_wait_until: int | None = None
 
     async def status(self) -> AuthStatus:
         return AuthStatus(authenticated=self.authenticated)

@@ -10,6 +10,11 @@ receives as `{type, payload}` JSON, until the client disconnects or a send
 fails. T15 does not read any client->server messages (not doing per the
 task spec) — the loop only ever awaits the subscriber queue, never
 `websocket.receive_*`.
+
+This endpoint is deliberately type-agnostic: it forwards whatever
+`{type, payload}` dict a publisher puts on the queue, so T27's two new
+event types (`session_expired`, `flood_wait` — now published from
+`telegram/client.py`, ARCH §7) need no change here at all.
 """
 
 from __future__ import annotations

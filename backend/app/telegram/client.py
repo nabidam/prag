@@ -15,7 +15,31 @@ callback `(chat_id, text) -> None`; this module owns only the Telethon
 `events.NewMessage` plumbing that invokes it (ARCH §2 boundary rule — this
 stays the ONLY module importing Telethon, and it must NOT import
 `scheduler`, so the wiring runs scheduler -> telegram, never the other
-way). `session_expired`/`flood_wait` WS events (T27) are still later.
+way).
+
+T27 adds `flood_wait`/`session_expired` WS events (ARCH §7: "Telegram
+errors are caught in `telegram/client.py` and mapped ... publish
+`flood_wait`/`session_expired`"). This module takes an optional `EventHub`
+(same `events: EventHub | None = None` shape `scheduler/loop.py` already
+uses) and publishes directly — ARCH §6's dependency diagram only draws
+`scheduler/loop.py`/`api/routes.py` as publishers, but §7's prose assigns
+this responsibility to this module by name, and it's the only module that
+ever sees the raw Telethon errors, so publishing anywhere else would mean
+re-throwing typed exceptions across a module boundary just to publish
+them one frame later (the same "the diagram doesn't spell out every edge"
+reasoning `scheduler/loop.py`'s own module docstring already gives for its
+`api/events.py` import). Only `iter_history` (T11, the scheduler's
+catch-up/backfill read — never awaited from a synchronous HTTP handler)
+gets the new resilience behavior: a `FloodWaitError` there publishes
+`flood_wait` + sleeps + retries automatically (FR-6/EC-4 "scan resumes
+automatically"), and an invalid session (`AuthKeyError`/
+`AuthKeyUnregisteredError`) publishes `session_expired` once per episode
+then raises `SessionExpired` so the scheduler's existing per-channel
+try/except (ARCH §7) skips this round. `list_dialogs` deliberately keeps
+its original raise-`FloodWait` behavior unchanged: it backs `POST
+/api/channels/refresh`'s documented `429 flood_wait` response (ARCH §4) —
+a synchronous request that must 429 promptly, not silently block on a
+sleep.
 """
 
 from __future__ import annotations
@@ -23,7 +47,8 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
-from collections.abc import Awaitable, Callable
+import time
+from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -43,6 +68,7 @@ from telethon.errors import (
     SessionPasswordNeededError,
 )
 
+from app.api.events import EventHub
 from app.config import Settings
 
 logger = logging.getLogger(__name__)
@@ -194,19 +220,58 @@ class TelegramService:
     startup on auth.
     """
 
-    def __init__(self, settings: Settings) -> None:
+    def __init__(self, settings: Settings, *, events: EventHub | None = None) -> None:
         self._settings = settings
         self._session_path: Path = settings.session_path
         self._client: TelegramClient | None = None
         self._lock = asyncio.Lock()
         # In-memory only: the phone mid-login, and the phone of the account
-        # that completed login this process lifetime. Phone-prefill on a
-        # relogin *after a restart* (when this is None again) is T27 scope.
+        # that completed login this process lifetime. Kept across a mid-
+        # session `session_expired` episode (only `logout()` clears it) so
+        # `status()` can surface it for the S4 Re-login prefill (T27, F5) —
+        # a full process restart still loses it, an accepted gap since
+        # there's no durable phone storage in ARCH §3's schema.
         self._phone: str | None = None
         # T17 live-forward: set by `set_new_message_handler`, invoked by
         # `_on_new_message` once a client is connected. `None` until
         # `main.py`'s lifespan registers the scheduler's callback.
         self._new_message_handler: NewMessageCallback | None = None
+        # T27: optional so every pre-T27 `TelegramService(...)` call site
+        # keeps compiling unchanged (same `events: EventHub | None = None`
+        # pattern `scheduler/loop.py` already uses) — `None` makes every
+        # `_publish` call below a no-op.
+        self._events = events
+        # T27: absolute unix-seconds timestamp a `FloodWaitError` hit inside
+        # `iter_history` is expected to clear, or `None` when not currently
+        # waiting — read by `GET /api/scan/status` (ARCH §4) so a freshly
+        # (re)connected client can reconstruct the countdown without having
+        # caught the transient `flood_wait` WS event (EC-4).
+        self._flood_wait_until: int | None = None
+        # T27: true once `session_expired` has been published for the
+        # CURRENT invalid-session episode — debounces re-publishing it on
+        # every subsequent `iter_history` call (e.g. once per enabled
+        # channel per scan cycle) until a fresh login resets it.
+        self._session_expired_notified = False
+
+    @property
+    def flood_wait_until(self) -> int | None:
+        """Absolute unix-seconds deadline of an in-progress `iter_history`
+        FloodWait sleep, or `None` (T27, ARCH §4 `scan/status.flood_wait_until`).
+        """
+        return self._flood_wait_until
+
+    def _publish(self, event_type: str, payload: Mapping[str, Any]) -> None:
+        """Best-effort publish to the event hub (T27), mirroring
+        `scheduler/loop.py::Scheduler._publish` — `EventHub.publish` itself
+        already never blocks/raises, this is just this module's own safety
+        net so a bug in a payload here can never break a Telegram call.
+        """
+        if self._events is None:
+            return
+        try:
+            self._events.publish(event_type, payload)
+        except Exception:
+            logger.exception("telegram.publish_failed type=%s", event_type)
 
     async def send_code(self, phone: str) -> LoginStep:
         """Trigger a real Telegram code send. Always the first login step.
@@ -247,6 +312,10 @@ class TelegramService:
                 logger.warning("telegram.verify_code invalid_code")
                 raise InvalidCode() from exc
             self._secure_session_file()
+            # T27: a completed login ends any prior invalid-session episode
+            # — the next `iter_history` AuthKeyError (a fresh episode) gets
+            # its own `session_expired` publish.
+            self._session_expired_notified = False
             return "done"
 
     async def verify_password(self, password: str) -> LoginStep:
@@ -261,6 +330,7 @@ class TelegramService:
                 logger.warning("telegram.verify_password wrong_password")
                 raise WrongPassword() from exc
             self._secure_session_file()
+            self._session_expired_notified = False
             return "done"
 
     async def is_authenticated(self) -> bool:
@@ -283,11 +353,15 @@ class TelegramService:
             return False
 
     async def status(self) -> AuthStatus:
-        """Backs `GET /api/auth/status` (ARCH §4)."""
+        """Backs `GET /api/auth/status` (ARCH §4). `phone` is surfaced even
+        while unauthenticated (T27, F5 Re-login prefill): once a login has
+        completed this process's lifetime, `self._phone` stays set through
+        a mid-session `session_expired` episode (only `logout()` clears
+        it), so a fresh, never-logged-in-this-process boot still reports
+        no phone (`self._phone` is `None` until a login ever succeeds).
+        """
         authenticated = await self.is_authenticated()
-        if not authenticated:
-            return AuthStatus(authenticated=False)
-        return AuthStatus(authenticated=True, phone=self._phone)
+        return AuthStatus(authenticated=authenticated, phone=self._phone)
 
     async def list_dialogs(self) -> list[DialogInfo]:
         """Fetch the account's channel/group dialogs (ARCH §4 channels seed).
@@ -336,20 +410,48 @@ class TelegramService:
         Serialized under the same lock as every other Telethon call (ARCH
         §1/§2 "Telegram serial"). Bounded by `_HISTORY_LIMIT` per call as a
         safety valve — see its docstring.
+
+        T27 (ARCH §7, FR-6/EC-4, EC-5): this is the one Telegram call
+        exclusively used from the background scheduler (never awaited from
+        a synchronous HTTP handler — see the module docstring), so it is
+        the seam that gets FloodWait auto-resume: publish `flood_wait` +
+        sleep the given seconds + retry the same read, rather than raising
+        and losing the channel this round. An invalid session
+        (`AuthKeyError`/`AuthKeyUnregisteredError`) publishes
+        `session_expired` once per episode (debounced via
+        `_session_expired_notified`, reset on the next successful login)
+        and raises `SessionExpired` — the scheduler's existing per-channel
+        `except Exception: continue` (ARCH §7) already skips this round
+        without changes there.
         """
+        offset_date = datetime.fromtimestamp(since, tz=UTC) if since is not None else None
         async with self._lock:
-            client = await self._get_client()
-            offset_date = datetime.fromtimestamp(since, tz=UTC) if since is not None else None
-            texts: list[str] = []
-            try:
-                async for message in client.iter_messages(
-                    channel_id, offset_date=offset_date, reverse=True, limit=_HISTORY_LIMIT
-                ):
-                    if message.message:
-                        texts.append(message.message)
-            except FloodWaitError as exc:
-                raise FloodWait(retry_after=exc.seconds) from exc
-            return texts
+            while True:
+                client = await self._get_client()
+                texts: list[str] = []
+                try:
+                    async for message in client.iter_messages(
+                        channel_id, offset_date=offset_date, reverse=True, limit=_HISTORY_LIMIT
+                    ):
+                        if message.message:
+                            texts.append(message.message)
+                    return texts
+                except FloodWaitError as exc:
+                    self._flood_wait_until = int(time.time()) + exc.seconds
+                    self._publish("flood_wait", {"retry_after": exc.seconds})
+                    logger.warning(
+                        "telegram.iter_history_flood_wait channel=%s retry_after=%s",
+                        channel_id,
+                        exc.seconds,
+                    )
+                    await asyncio.sleep(exc.seconds)
+                    self._flood_wait_until = None
+                except (AuthKeyError, AuthKeyUnregisteredError) as exc:
+                    if not self._session_expired_notified:
+                        self._session_expired_notified = True
+                        self._publish("session_expired", {})
+                        logger.warning("telegram.session_expired channel=%s", channel_id)
+                    raise SessionExpired() from exc
 
     def set_new_message_handler(self, callback: NewMessageCallback) -> None:
         """Register the scheduler's live-forward callback (T17, FR-3/18).

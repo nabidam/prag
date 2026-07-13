@@ -1,18 +1,21 @@
 """CONVENTIONS: the Telegram client has no test file at v1 — real login is
-covered by DEMO GATE 1, not automated tests. The one documented exception is
-the pure FloodWait -> typed-error mapping, faked at the Telethon call seam
-(no network): that's cheap, deterministic, and worth locking down here.
+covered by DEMO GATE 1, not automated tests. The documented exceptions are
+the pure FloodWait -> typed-error mapping (login flow) and, as of T27, the
+`iter_history` resilience behavior (ARCH §7): both are faked at the
+Telethon call seam (no network), cheap and deterministic to lock down here.
 """
 
 from __future__ import annotations
 
+import time
 from pathlib import Path
+from typing import Any
 
 import pytest
-from telethon.errors import FloodWaitError
+from telethon.errors import AuthKeyError, AuthKeyUnregisteredError, FloodWaitError
 
 from app.config import Settings
-from app.telegram.client import FloodWait, TelegramService
+from app.telegram.client import FloodWait, SessionExpired, TelegramService
 
 
 def _settings(tmp_path: Path) -> Settings:
@@ -48,3 +51,176 @@ async def test_send_code_maps_flood_wait_to_typed_error(tmp_path: Path) -> None:
         await service.send_code("+15551234567")
 
     assert exc_info.value.retry_after == 5
+
+
+# --- T27: iter_history resilience (ARCH §7, FR-6/EC-4, EC-5) ----------------
+
+
+class _FakeEvents:
+    """Duck-typed stand-in for `EventHub` — just records `publish()` calls."""
+
+    def __init__(self) -> None:
+        self.published: list[tuple[str, dict[str, Any]]] = []
+
+    def publish(self, event_type: str, payload: dict[str, Any]) -> None:
+        self.published.append((event_type, dict(payload)))
+
+
+class _FakeMessage:
+    def __init__(self, text: str) -> None:
+        self.message = text
+
+
+class _FakeMessageIter:
+    """One `client.iter_messages(...)` call's worth of results — either an
+    exception raised on the first `__anext__` (mirrors Telethon raising
+    mid-iteration) or a fixed list of message texts yielded then StopAsyncIteration.
+    """
+
+    def __init__(self, outcome: Exception | list[str]) -> None:
+        self._outcome = outcome
+        self._index = 0
+
+    def __aiter__(self) -> _FakeMessageIter:
+        return self
+
+    async def __anext__(self) -> _FakeMessage:
+        if isinstance(self._outcome, Exception):
+            raise self._outcome
+        if self._index >= len(self._outcome):
+            raise StopAsyncIteration
+        text = self._outcome[self._index]
+        self._index += 1
+        return _FakeMessage(text)
+
+
+class _FakeHistoryClient:
+    """Stands in for the Telethon client at the `_get_client()` seam —
+    `iter_messages` returns one queued outcome per call, in order.
+    """
+
+    def __init__(self, outcomes: list[Exception | list[str]]) -> None:
+        self._outcomes = outcomes
+        self.call_count = 0
+
+    def iter_messages(
+        self, channel_id: int, *, offset_date: object, reverse: bool, limit: int
+    ) -> _FakeMessageIter:
+        outcome = self._outcomes[self.call_count]
+        self.call_count += 1
+        return _FakeMessageIter(outcome)
+
+
+def _service_with_history(
+    tmp_path: Path, outcomes: list[Exception | list[str]], events: _FakeEvents | None = None
+) -> tuple[TelegramService, _FakeHistoryClient]:
+    service = TelegramService(_settings(tmp_path), events=events)
+    fake_client = _FakeHistoryClient(outcomes)
+
+    async def _fake_get_client() -> _FakeHistoryClient:
+        return fake_client
+
+    service._get_client = _fake_get_client  # type: ignore[method-assign]
+    return service, fake_client
+
+
+async def test_iter_history_flood_wait_publishes_event_sleeps_and_retries(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    events = _FakeEvents()
+    service, _ = _service_with_history(
+        tmp_path, [FloodWaitError(request=None, capture=5), ["hello world"]], events=events
+    )
+
+    sleeps: list[float] = []
+
+    async def _fake_sleep(seconds: float) -> None:
+        sleeps.append(seconds)
+
+    monkeypatch.setattr("app.telegram.client.asyncio.sleep", _fake_sleep)
+
+    result = await service.iter_history(1001, since=None)
+
+    assert result == ["hello world"]
+    assert sleeps == [5]
+    assert events.published == [("flood_wait", {"retry_after": 5})]
+    # Cleared once the sleep/retry completes — not left stuck "waiting"
+    # (ARCH §4 `scan/status.flood_wait_until`).
+    assert service.flood_wait_until is None
+
+
+async def test_iter_history_flood_wait_sets_flood_wait_until_during_the_sleep(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    events = _FakeEvents()
+    service, _ = _service_with_history(
+        tmp_path, [FloodWaitError(request=None, capture=5), []], events=events
+    )
+
+    seen_during_sleep: list[int | None] = []
+
+    async def _fake_sleep(seconds: float) -> None:
+        seen_during_sleep.append(service.flood_wait_until)
+
+    monkeypatch.setattr("app.telegram.client.asyncio.sleep", _fake_sleep)
+
+    now = int(time.time())
+    await service.iter_history(1001, since=None)
+
+    assert len(seen_during_sleep) == 1
+    assert seen_during_sleep[0] is not None
+    assert now + 5 <= seen_during_sleep[0] <= now + 6
+    assert service.flood_wait_until is None
+
+
+async def test_iter_history_auth_key_error_publishes_session_expired_once(
+    tmp_path: Path,
+) -> None:
+    events = _FakeEvents()
+    outcomes: list[Exception | list[str]] = [
+        AuthKeyError(request=None, message="AUTH_KEY_INVALID"),
+        AuthKeyUnregisteredError(request=None),
+    ]
+    service, _ = _service_with_history(tmp_path, outcomes, events=events)
+
+    with pytest.raises(SessionExpired):
+        await service.iter_history(1001, since=None)
+    with pytest.raises(SessionExpired):
+        await service.iter_history(1002, since=None)
+
+    # Debounced: only the FIRST invalid-session episode publishes — a
+    # second channel hitting the same broken session in the same episode
+    # must not spam a second `session_expired` frame.
+    assert events.published == [("session_expired", {})]
+
+
+async def test_iter_history_session_expired_republishes_after_a_fresh_login(
+    tmp_path: Path,
+) -> None:
+    events = _FakeEvents()
+    service, _ = _service_with_history(
+        tmp_path,
+        [AuthKeyError(request=None, message="AUTH_KEY_INVALID")],
+        events=events,
+    )
+
+    with pytest.raises(SessionExpired):
+        await service.iter_history(1001, since=None)
+    assert events.published == [("session_expired", {})]
+
+    # A completed login resets the debounce flag (T27) — simulate that
+    # directly rather than driving the full send_code/verify_code flow,
+    # which needs its own Telethon-shaped fake unrelated to this seam.
+    service._session_expired_notified = False
+
+    fake_client = _FakeHistoryClient([AuthKeyError(request=None, message="AUTH_KEY_INVALID")])
+
+    async def _fake_get_client_2() -> _FakeHistoryClient:
+        return fake_client
+
+    service._get_client = _fake_get_client_2  # type: ignore[method-assign]
+
+    with pytest.raises(SessionExpired):
+        await service.iter_history(1002, since=None)
+
+    assert events.published == [("session_expired", {}), ("session_expired", {})]

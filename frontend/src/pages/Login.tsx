@@ -6,12 +6,20 @@
 // `step` (ARCH §4/§5). On the terminal step's success, lib/api.ts
 // invalidates the auth-status query — App.tsx's guard picks that up and
 // redirects to S1 (no navigate() call needed here).
+//
+// T27, F5: also reads `useAuthStatus()` for its `phone` field (surfaced by
+// the backend even while unauthenticated, once a login has completed this
+// process's lifetime — `telegram/client.py::status()`) and passes it to
+// PhoneStep as a prefill, so the Re-login path re-shows the same phone
+// number instead of an empty field.
 import { useState } from "react";
 
 import { CodeStep, PasswordStep, PhoneStep, type WizardStep } from "@/components/LoginSteps";
+import { useAuthStatus } from "@/lib/api";
 
 export default function Login() {
   const [step, setStep] = useState<WizardStep>("phone");
+  const { data: authStatus } = useAuthStatus();
   // UX.md S4's wireframe hardcodes "Step 1 of 3" — the true total (2 vs. 3)
   // is only known once verify-code resolves (2FA is account-dependent), so
   // "of 3" (the wizard's max length) is shown throughout rather than
@@ -25,7 +33,7 @@ export default function Login() {
           <h1 className="text-display text-foreground">Connect Telegram</h1>
           <p className="text-caption text-muted-foreground">Step {stepNumber} of 3</p>
         </div>
-        {step === "phone" && <PhoneStep onAdvance={setStep} />}
+        {step === "phone" && <PhoneStep onAdvance={setStep} initialPhone={authStatus?.phone} />}
         {step === "code" && <CodeStep onAdvance={setStep} onBack={() => setStep("phone")} />}
         {step === "password" && <PasswordStep onBack={() => setStep("code")} />}
       </div>

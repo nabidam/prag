@@ -2,12 +2,13 @@
 // (ARCH §5): Sidebar + status-strip slot + <Outlet>. Login (S4) renders
 // standalone, outside this shell (DESIGN.md §6).
 
+import { useEffect } from "react";
 import { Outlet } from "react-router-dom";
 
 import { useHealth } from "@/lib/api";
-import { useLiveUpdates } from "@/lib/ws";
+import { clearSessionExpired, useLiveUpdates } from "@/lib/ws";
 
-import Banner from "./Banner";
+import Banner, { FloodWaitBanner, SessionExpiredBanner } from "./Banner";
 import Sidebar from "./Sidebar";
 import StatusStrip from "./StatusStrip";
 
@@ -29,13 +30,27 @@ export default function AppShell() {
   // read-only via `useConnectionStatus()` (no second socket).
   const { connected } = useLiveUpdates();
 
+  // T27: a fresh AppShell mount only happens once the app is authenticated
+  // again (first load, or right after a successful S4 re-login redirect —
+  // App.tsx unmounts Login and mounts this shell the instant `authenticated`
+  // flips true) — the right moment to clear a `session_expired` flag left
+  // over from a previous session (lib/ws.ts, no dedicated "cleared" WS event
+  // exists to do this reactively instead).
+  useEffect(() => {
+    clearSessionExpired();
+  }, []);
+
   return (
     <div className="flex h-screen bg-background text-foreground">
       <Sidebar />
       <div className="flex min-h-0 min-w-0 flex-1 flex-col">
-        {/* Status-strip slot (UX.md: persistent on S1-S3) + the WS-lost
-            banner directly beneath it (UX.md S1 "Error — WebSocket lost"). */}
+        {/* Status-strip slot (UX.md: persistent on S1-S3) + banners
+            directly beneath it: session-expired (EC-5) and FloodWait
+            (EC-4) first — both real errors/warnings needing attention —
+            then the WS-lost banner (UX.md S1 "Error — WebSocket lost"). */}
         <StatusStrip />
+        <SessionExpiredBanner />
+        <FloodWaitBanner />
         {!connected && <Banner />}
         {/* `h-screen` (not `min-h-screen`) on the shell root above is load-
             bearing: `min-height` is a floor, not a ceiling, so it never

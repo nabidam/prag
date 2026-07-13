@@ -60,6 +60,9 @@ class FakeTelegramService:
         # just that the route returned "queued") without needing a second
         # threading.Event per call.
         self.calls: list[int] = []
+        # T27: `GET /api/scan/status` now reads this straight off the
+        # telegram service (see `api/routes.py::scan_status`).
+        self.flood_wait_until: int | None = None
 
     def block_history_on(self, release: threading.Event) -> None:
         self._release = release
@@ -522,9 +525,7 @@ def test_get_proxies_sort_and_dir_order_with_pinned_floated_to_top(client: TestC
     _seed_working_proxy(client, identity="id-slow", raw_uri="vless://b#B", latency_ms=50)
     _seed_working_proxy(client, identity="id-mid", raw_uri="vless://c#C", latency_ms=30)
     conn = client.app.state.db  # type: ignore[union-attr]
-    slow_id = conn.execute(
-        "SELECT id FROM proxies WHERE identity = 'id-slow'"
-    ).fetchone()["id"]
+    slow_id = conn.execute("SELECT id FROM proxies WHERE identity = 'id-slow'").fetchone()["id"]
     assert repo.patch_proxy(conn, slow_id, pinned=True) == (True, "working")
 
     asc = client.get("/api/proxies", params={"sort": "latency_ms", "dir": "asc"}).json()
@@ -547,9 +548,7 @@ def test_patch_proxy_pinned_persists_and_floats_to_top_on_default_query(
     _seed_working_proxy(client, identity="id-fast", raw_uri="vless://a#A", latency_ms=10)
     _seed_working_proxy(client, identity="id-slow", raw_uri="vless://b#B", latency_ms=50)
     conn = client.app.state.db  # type: ignore[union-attr]
-    slow_id = conn.execute(
-        "SELECT id FROM proxies WHERE identity = 'id-slow'"
-    ).fetchone()["id"]
+    slow_id = conn.execute("SELECT id FROM proxies WHERE identity = 'id-slow'").fetchone()["id"]
 
     response = client.patch(f"/api/proxies/{slow_id}", json={"pinned": True})
 

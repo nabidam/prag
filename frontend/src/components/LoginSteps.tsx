@@ -164,8 +164,14 @@ function BackLink(props: { onClick: () => void; disabled: boolean }) {
   );
 }
 
-export function PhoneStep(props: { onAdvance: (step: WizardStep) => void }) {
-  const [phone, setPhone] = useState("");
+export function PhoneStep(props: {
+  onAdvance: (step: WizardStep) => void;
+  /** T27, F5: prefilled from `GET /api/auth/status`'s `phone` field on a
+   * relogin after a mid-session expiry — `undefined` (fresh login, never
+   * authenticated this process) falls back to the original empty field. */
+  initialPhone?: string;
+}) {
+  const [phone, setPhone] = useState(props.initialPhone ?? "");
   const { message, setError, isFloodWaiting } = useFieldError();
   const sendCode = useSendCode();
   const fieldId = useId();

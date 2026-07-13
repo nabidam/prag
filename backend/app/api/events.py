@@ -15,6 +15,12 @@ and never raises, whether there are zero subscribers, a full subscriber
 queue, or a subscriber that's about to disconnect. A slow/stalled
 subscriber only ever loses its own events (dropped, logged) — it can never
 stall a publisher (the scheduler's scan loop) or affect other subscribers.
+
+T27 adds a second publisher — `telegram/client.py` — for the
+`session_expired`/`flood_wait` event types (ARCH §7). `event_type` is a
+plain `str` here, not a `Literal`, so this hub needed no change to accept
+them: any producer can publish any type, and `api/ws.py` forwards it
+type-agnostically either way.
 """
 
 from __future__ import annotations
@@ -77,6 +83,4 @@ class EventHub:
             try:
                 queue.put_nowait(event)
             except asyncio.QueueFull:
-                logger.warning(
-                    "events.subscriber_queue_full dropping event type=%s", event_type
-                )
+                logger.warning("events.subscriber_queue_full dropping event type=%s", event_type)
