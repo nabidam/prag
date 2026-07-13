@@ -240,6 +240,42 @@ export function useToggleChannel(): UseMutationResult<
   });
 }
 
+/** PATCH /api/channels/bulk {channel_ids, enabled} — bulk enable/disable for
+ * the S2 selection bar (Task 4). Same optimistic-flip/rollback shape as
+ * `useToggleChannel` above, just applied to N rows in one cache write. */
+export function useBulkToggleChannels(): UseMutationResult<
+  { updated: number[] },
+  ApiError,
+  { ids: number[]; enabled: boolean },
+  { previous?: Channel[] }
+> {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: ({ ids, enabled }) =>
+      apiFetch<{ updated: number[] }>("/api/channels/bulk", {
+        method: "PATCH",
+        body: JSON.stringify({ channel_ids: ids, enabled }),
+      }),
+    onMutate: async ({ ids, enabled }) => {
+      await queryClient.cancelQueries({ queryKey: CHANNELS_KEY });
+      const previous = queryClient.getQueryData<Channel[]>(CHANNELS_KEY);
+      const idSet = new Set(ids);
+      queryClient.setQueryData<Channel[]>(CHANNELS_KEY, (rows) =>
+        rows?.map((row) => (idSet.has(row.id) ? { ...row, enabled } : row)),
+      );
+      return { previous };
+    },
+    onError: (_err, _vars, context) => {
+      if (context?.previous) {
+        queryClient.setQueryData(CHANNELS_KEY, context.previous);
+      }
+    },
+    onSettled: () => {
+      void queryClient.invalidateQueries({ queryKey: CHANNELS_KEY });
+    },
+  });
+}
+
 /** POST /api/channels/refresh — "Refresh dialogs" header action (F3 step 1):
  * re-seeds from the Telegram account, adding new dialogs while leaving
  * existing rows' `enabled` untouched (ARCH §4). */
