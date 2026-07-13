@@ -207,7 +207,7 @@ same optimistic-update/rollback shape as `useToggleChannel` (api.ts:211-241).
 
 ---
 
-## Task 4 — Frontend: selection state, select-all/deselect-all, bulk action bar — DONE (COMMIT_SHA)
+## Task 4 — Frontend: selection state, select-all/deselect-all, bulk action bar — DONE (34b23e3)
 
 **Verification evidence:** `cd frontend && npm run build` (`tsc -b --noEmit &&
 vite build`) passed clean with the new `selectedIds`/`onToggleSelect`/
