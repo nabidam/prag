@@ -640,6 +640,23 @@ T8 (pure parser) and the T9→T10 engine pair are independent and may be built i
 - **Not doing:** nothing backend (T24 owns it).
 
 ### T26 — Backfill (M2) + backend path  *(chunk C5, part 1)*
+- **Status:** DONE — `<SHA>`. Verification evidence: backend suite 151 passed (up from 139 — 12 new
+  tests: `Scheduler.run_backfill` reads `since = live_forward_started_at - minutes*60`, only enabled
+  channels, cross-channel dedup to one row, never bumps `last_scanned`/`configs_found`, `state`
+  transitions idle→backfilling→idle, and — deterministically via a blocked fake `iter_history` —
+  genuinely runs after a concurrently-running scan releases the lock rather than being dropped
+  (`POST /api/backfill` route-level test asserts the same via two real `iter_history` calls
+  landing); plus `401 no_session`/`400 invalid_minutes`/`202 started` route tests); `mypy`/`ruff`
+  clean. Playwright headless run against the built app (real dev DB/session): Backfill button opens
+  the modal, primary label reads "Start backfill" when idle, `0`/`99999` minutes show the inline
+  VR-8 range error and block submit, Esc closes, a valid submit closes the modal immediately and
+  shows the "Backfill started…" inline confirmation, `GET /api/scan/status` observed
+  idle→backfilling→idle with no console errors. The "Queue backfill" label + queued-confirmation
+  path is covered by the deterministic backend tests above rather than the live run — the sandboxed
+  dev channels' real scans complete too fast to reliably catch mid-flight from a fresh page load.
+  Two authorized file-list deviations (documented in-file, same pattern T21/T25 already used):
+  `lib/api.ts` (`useStartBackfill` — CONVENTIONS.md's "no fetch in components" rule), and
+  `Channels.tsx` also pulls in `useScanStatus` (needed to drive the modal's live label).
 - **Objective:** The Backfill modal and its endpoint: a minutes window that queues after any running
   scan and covers all enabled channels (dedup makes re-reads no-ops).
 - **Inputs:** UX M2 + F3, ARCH §4 (backfill), FR (backfill), VR-8, ECg-6, AC-V7 (backfill half).

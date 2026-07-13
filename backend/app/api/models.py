@@ -117,9 +117,31 @@ class ChannelRefreshResponse(BaseModel):
 
 
 class ScanStartResponse(BaseModel):
-    """`POST /api/scan` response shape (ARCH §4)."""
+    """`POST /api/scan` response shape (ARCH §4). Reused as-is for
+    `POST /api/backfill` (T26) — ARCH §4 documents the identical
+    `202 {status:"started"|"queued"}` shape for both, so this is the same
+    response model rather than a duplicate `BackfillStartResponse`.
+    """
 
     status: Literal["started", "queued"]
+
+
+class BackfillRequest(BaseModel):
+    """`POST /api/backfill` body (ARCH §4) — VR-8: integer 1-10080 minutes
+    (<= 7 days). A validation failure never reaches the route (same
+    `RequestValidationError` -> `400 {field,message}` mapping every other
+    field validator here relies on, `routes.py`'s `_FIELD_TO_CODE["minutes"]
+    -> "invalid_minutes"` per ARCH §4).
+    """
+
+    minutes: int
+
+    @field_validator("minutes")
+    @classmethod
+    def _validate_minutes(cls, value: int) -> int:
+        if not (1 <= value <= 10080):
+            raise ValueError("must be between 1 and 10080")
+        return value
 
 
 class ScanStatusResponse(BaseModel):

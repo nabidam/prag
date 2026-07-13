@@ -33,6 +33,7 @@ from fastapi.responses import JSONResponse, PlainTextResponse
 
 from app.api.models import (
     AuthStatusResponse,
+    BackfillRequest,
     ChannelPatchRequest,
     ChannelPatchResponse,
     ChannelRefreshResponse,
@@ -91,6 +92,10 @@ _FIELD_TO_CODE = {
     "probe_timeout_s": "invalid_probe_timeout_s",
     "probe_url": "invalid_probe_url",
     "speedtest_top_n": "invalid_speedtest_top_n",
+    # T26 (VR-8): POST /api/backfill's `minutes` field, ARCH §4 `400
+    # invalid_minutes`, same one-code-per-field shape as the settings
+    # entries above.
+    "minutes": "invalid_minutes",
 }
 
 
@@ -322,6 +327,24 @@ async def start_scan(request: Request) -> ScanStartResponse:
     scheduler = _scheduler(request)
     already_scanning = scheduler.is_scanning
     _fire_and_forget(request, scheduler.run_scan())
+    return ScanStartResponse(status="queued" if already_scanning else "started")
+
+
+@scan_router.post("/backfill", status_code=202)
+async def start_backfill(body: BackfillRequest, request: Request) -> ScanStartResponse:
+    """`POST /api/backfill` (ARCH §4 scans, VR-8, F3, AC-V7 backfill half).
+    Same race-free `is_scanning`-snapshot-before-fire shape as `start_scan`
+    above — the difference is what happens on the scheduler side: unlike
+    `run_scan()`'s no-op-when-busy queue, `Scheduler.run_backfill()` blocks
+    on the single-scan lock, so a "queued" backfill genuinely runs once the
+    in-flight scan releases it (UX.md M2: "if a scan is already running,
+    the button reads Queue backfill" — it still fires, it just waits its
+    turn) rather than being dropped.
+    """
+    await _require_session(request)
+    scheduler = _scheduler(request)
+    already_scanning = scheduler.is_scanning
+    _fire_and_forget(request, scheduler.run_backfill(body.minutes))
     return ScanStartResponse(status="queued" if already_scanning else "started")
 
 

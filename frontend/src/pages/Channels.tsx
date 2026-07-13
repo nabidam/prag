@@ -1,16 +1,29 @@
 // pages/Channels.tsx — S2 (manage which Telegram channels/groups are
 // scanned). Header actions, the channel table, and every state UX.md S2
 // defines (loading/seeding, no-dialogs ECg-4, error). Scan now is wired
-// here (T13, POST /api/scan via lib/api.ts's useStartScan); Backfill stays
-// disabled until T26 per TASKS.md T7/T13 "Not doing". T22 adds the S2
+// here (T13, POST /api/scan via lib/api.ts's useStartScan). T22 adds the S2
 // toolbar's client-side search (title/@username) and column sort — same
 // split as Proxies.tsx/ProxyTable.tsx: this page owns filter/sort state and
-// the derived array, ChannelTable.tsx stays presentational.
+// the derived array, ChannelTable.tsx stays presentational. T26 wires the
+// M2 Backfill modal (`useStartBackfill`), replacing the disabled T7/T13
+// placeholder button — the modal's own Start/Queue label reads live off
+// `useScanStatus()`, added here for exactly that (this page didn't need
+// scan-status before).
 
 import { useEffect, useMemo, useState } from "react";
 
+import BackfillModal from "@/components/BackfillModal";
 import ChannelTable, { type SortColumn, type SortDir } from "@/components/ChannelTable";
-import { ApiError, type Channel, useChannels, useRefreshChannels, useStartScan, useToggleChannel } from "@/lib/api";
+import {
+  ApiError,
+  type Channel,
+  useChannels,
+  useRefreshChannels,
+  useScanStatus,
+  useStartBackfill,
+  useStartScan,
+  useToggleChannel,
+} from "@/lib/api";
 
 /** `null`s (never-scanned channels) always sort last regardless of
  * direction — same convention ProxyTable.tsx/Proxies.tsx use for "—" cells:
@@ -61,7 +74,10 @@ export default function Channels() {
   const refreshChannels = useRefreshChannels();
   const toggleChannel = useToggleChannel();
   const startScan = useStartScan();
+  const startBackfill = useStartBackfill();
+  const scanStatusQuery = useScanStatus();
   const [savingIds, setSavingIds] = useState<Set<number>>(new Set());
+  const [isBackfillModalOpen, setIsBackfillModalOpen] = useState(false);
   const [search, setSearch] = useState("");
   const [sortColumn, setSortColumn] = useState<SortColumn | null>(null);
   const [sortDir, setSortDir] = useState<SortDir>("asc");
@@ -76,7 +92,7 @@ export default function Channels() {
   // banner's — it just confirms the click landed. No auto-dismiss timer:
   // it simply gets replaced by the next scan click, same as the FloodWait
   // banner below being driven by its own state.
-  const [scanMessage, setScanMessage] = useState<string | undefined>(undefined);
+  const [actionMessage, setActionMessage] = useState<string | undefined>(undefined);
 
   function handleRefresh() {
     setFloodWaitSeconds(undefined);
@@ -94,19 +110,41 @@ export default function Channels() {
   }
 
   function handleScanNow() {
-    setScanMessage(undefined);
+    setActionMessage(undefined);
     startScan.mutate(undefined, {
       onSuccess: (data) => {
-        setScanMessage(
+        setActionMessage(
           data.status === "queued"
             ? "Scan queued — a scan is already running."
             : "Scan started — see the Proxies page for progress.",
         );
       },
       onError: (err) => {
-        setScanMessage(err instanceof ApiError ? err.message : "Could not start scan.");
+        setActionMessage(err instanceof ApiError ? err.message : "Could not start scan.");
       },
     });
+  }
+
+  function handleBackfillStart(minutes: number) {
+    // UX.md M2: "On start: modal closes, status strip shows backfill
+    // progress" — closes immediately, doesn't wait on the round trip.
+    setIsBackfillModalOpen(false);
+    setActionMessage(undefined);
+    startBackfill.mutate(
+      { minutes },
+      {
+        onSuccess: (data) => {
+          setActionMessage(
+            data.status === "queued"
+              ? "Backfill queued — running after the current scan."
+              : "Backfill started — see the Proxies page for progress.",
+          );
+        },
+        onError: (err) => {
+          setActionMessage(err instanceof ApiError ? err.message : "Could not start backfill.");
+        },
+      },
+    );
   }
 
   function handleSort(column: SortColumn) {
@@ -184,9 +222,7 @@ export default function Channels() {
           <button
             type="button"
             className={SECONDARY_BUTTON}
-            disabled
-            aria-disabled="true"
-            title="Backfill lands in a later update"
+            onClick={() => setIsBackfillModalOpen(true)}
           >
             Backfill
           </button>
@@ -202,13 +238,13 @@ export default function Channels() {
         </div>
       </header>
 
-      {scanMessage && (
+      {actionMessage && (
         <div
           role="status"
           aria-live="polite"
           className="rounded-md border border-border bg-surface-raised px-4 py-3 text-label text-foreground"
         >
-          {scanMessage}
+          {actionMessage}
         </div>
       )}
 
@@ -280,6 +316,14 @@ export default function Channels() {
           sortColumn={sortColumn}
           sortDir={sortDir}
           onSort={handleSort}
+        />
+      )}
+
+      {isBackfillModalOpen && (
+        <BackfillModal
+          isScanRunning={scanStatusQuery.data !== undefined && scanStatusQuery.data.state !== "idle"}
+          onClose={() => setIsBackfillModalOpen(false)}
+          onStart={handleBackfillStart}
         />
       )}
     </div>

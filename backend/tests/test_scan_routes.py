@@ -55,6 +55,11 @@ class FakeTelegramService:
         self.history: dict[int, list[str]] = {}
         self.entered_history = threading.Event()
         self._release: threading.Event | None = None
+        # T26: every iter_history call, in order — lets backfill-queued-
+        # behind-a-scan tests prove the queued call actually landed (not
+        # just that the route returned "queued") without needing a second
+        # threading.Event per call.
+        self.calls: list[int] = []
 
     def block_history_on(self, release: threading.Event) -> None:
         self._release = release
@@ -66,6 +71,7 @@ class FakeTelegramService:
         return self.authenticated
 
     async def iter_history(self, channel_id: int, since: int | None) -> list[str]:
+        self.calls.append(channel_id)
         self.entered_history.set()
         if self._release is not None:
             await asyncio.to_thread(self._release.wait)
@@ -204,6 +210,78 @@ def test_second_post_scan_while_running_returns_202_queued(
         time.sleep(0.01)
     else:
         pytest.fail("scan never completed")
+
+
+# --- POST /api/backfill (T26) -----------------------------------------------
+
+
+def test_post_backfill_without_session_returns_401_no_session(client: TestClient) -> None:
+    client.app.state.telegram.authenticated = False  # type: ignore[union-attr]
+
+    response = client.post("/api/backfill", json={"minutes": 60})
+
+    assert response.status_code == 401
+    assert response.json()["error"]["code"] == "no_session"
+
+
+@pytest.mark.parametrize("minutes", [0, -1, 10081])
+def test_post_backfill_invalid_minutes_returns_400(client: TestClient, minutes: int) -> None:
+    response = client.post("/api/backfill", json={"minutes": minutes})
+
+    assert response.status_code == 400
+    assert response.json()["error"]["code"] == "invalid_minutes"
+
+
+def test_post_backfill_returns_202_started_when_idle(
+    client: TestClient, fake_telegram: FakeTelegramService, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _all_working_fake_test_configs(monkeypatch)
+
+    response = client.post("/api/backfill", json={"minutes": 60})
+
+    assert response.status_code == 202
+    assert response.json() == {"status": "started"}
+
+    for _ in range(200):
+        if client.get("/api/scan/status").json()["state"] == "idle":
+            break
+        time.sleep(0.01)
+
+
+def test_second_post_backfill_while_scan_running_returns_202_queued_and_runs_after(
+    client: TestClient, fake_telegram: FakeTelegramService, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _seed_channel(client, 1001, "Channel A")
+    fake_telegram.history = {1001: ["no configs here"]}
+    release = threading.Event()
+    fake_telegram.block_history_on(release)
+    _all_working_fake_test_configs(monkeypatch)
+
+    scan_response = client.post("/api/scan")
+    assert scan_response.status_code == 202
+    assert scan_response.json() == {"status": "started"}
+
+    assert fake_telegram.entered_history.wait(timeout=2), "scan never reached iter_history"
+
+    # Unlike a second POST /api/scan (dropped, see the test above), a
+    # backfill requested while the scan is running genuinely queues and
+    # runs once that scan finishes (UX.md M2 "Queue backfill").
+    backfill_response = client.post("/api/backfill", json={"minutes": 60})
+    assert backfill_response.status_code == 202
+    assert backfill_response.json() == {"status": "queued"}
+
+    release.set()
+    for _ in range(200):
+        if client.get("/api/scan/status").json()["state"] == "idle":
+            break
+        time.sleep(0.01)
+    else:
+        pytest.fail("scan/backfill never completed")
+
+    # Both the scan's and the backfill's own iter_history calls landed
+    # (channel 1001 read twice: once per run) — proof the queued backfill
+    # actually ran rather than being silently dropped.
+    assert fake_telegram.calls == [1001, 1001]
 
 
 # --- GET /api/scan/status ---------------------------------------------------

@@ -11,9 +11,6 @@ SQL). This module holds no SQL itself and never imports Telethon — it only
 calls the `telegram`/`testing`/`pool` service objects/functions, per the
 ARCH §2 boundary rule.
 
-Not built here (later chunks): geo lookup, and backfill's user-chosen
-window (T26).
-
 T15 adds best-effort WS event publishing (ARCH §4 WS table, §6 dependency
 graph): `status` frames at scan phase transitions and one `proxy_upsert`
 per resolved working proxy, via an optional `EventHub` (`app.api.events`)
@@ -68,6 +65,13 @@ produced a full latency-ranked batch to pick a top-N from). Settings are
 re-read fresh every cycle already (T17/AC-V6), so a saved
 `speedtest_top_n` change applies starting the next cycle like every other
 runtime-tunable knob.
+
+T26 adds the user-triggered backfill path (`run_backfill()` /
+`_run_backfill_body()`, ARCH §4 `POST /api/backfill`, F3): a user-chosen
+minutes window read via the same `iter_history` seam `_run_scan_body`
+already uses, blocking on the single-scan lock so a backfill requested
+while a scan is running genuinely runs after it (see `run_backfill`'s own
+docstring for why that's a different queue shape than `run_scan()`'s).
 """
 
 from __future__ import annotations
@@ -207,7 +211,7 @@ class Scheduler:
         # still enough for the REST status poll to visibly ADVANCE across a
         # scan's phases: idle -> scanning -> testing(total known, tested=0)
         # -> testing(tested==total) -> idle.
-        self._state: Literal["idle", "scanning", "testing", "revalidating"] = "idle"
+        self._state: Literal["idle", "scanning", "testing", "revalidating", "backfilling"] = "idle"
         self._channel: int | None = None
         self._tested = 0
         self._total = 0
@@ -236,13 +240,15 @@ class Scheduler:
         return self._queued
 
     @property
-    def state(self) -> Literal["idle", "scanning", "testing", "revalidating"]:
+    def state(self) -> Literal["idle", "scanning", "testing", "revalidating", "backfilling"]:
         """Current scan phase (T12/T17 status poll `state` field). `idle`
         between scans; `scanning` while reading channel history;
         `testing` while the test engine batch is running; `revalidating`
-        while the periodic cycle re-tests the working set (T17). ARCH §4's
-        remaining state, `backfilling`, still isn't reachable — that's
-        T26 scope.
+        while the periodic cycle re-tests the working set (T17);
+        `backfilling` for the whole duration of a user-triggered backfill
+        (T26) — unlike the catch-up path, backfill doesn't split its own
+        read/test phases into separate `state` values (ARCH §4 lists
+        `backfilling` as one flat phase, not `scanning`+`testing`).
         """
         return self._state
 
@@ -887,3 +893,177 @@ class Scheduler:
         for row in working_rows:
             if row.identity in touched:
                 self._publish("proxy_upsert", _proxy_row_to_upsert_payload(row))
+
+    # --- T26: user-triggered backfill ------------------------------------
+
+    async def run_backfill(self, minutes: int) -> None:
+        """The backfill path (ARCH §4 `POST /api/backfill`, F3, AC-V7
+        backfill half). Blocks on the single-scan lock — deliberately NOT
+        `run_scan()`'s non-blocking check-then-bail shape. UX.md M2's
+        contract is "Queue backfill ... runs after any current scan
+        finishes", not "dropped like a redundant second Scan-now click", so
+        this simply awaits the lock (same blocking-acquire shape
+        `_run_periodic_cycle` already uses for its own "wait then run"
+        case): if a scan is running, this call sits in the lock's FIFO
+        wait queue and starts the moment that scan's `finally` releases it.
+        `api/routes.py::start_backfill` decides the `202 started/queued`
+        response word from a pre-fire `is_scanning` snapshot, the same
+        race-free pattern `POST /api/scan` already uses — this method's
+        own job is only ever "eventually run it once", never the HTTP
+        wording.
+        """
+        async with self._lock:
+            await self._run_backfill_body(minutes)
+
+    async def _run_backfill_body(self, minutes: int) -> None:
+        """The actual backfill body; see `run_backfill` for the lock
+        boundary around this. Reuses `iter_history(channel_id, since)` —
+        the same catch-up read `_run_scan_body` uses — rather than adding a
+        new Telethon call (`telegram/client.py` isn't in this task's file
+        list): `since` is computed as `live_forward_started_at - minutes`
+        (that settings key is stamped once, at the app's first-ever boot,
+        `pool/repo.py`'s `_DEFAULT_SETTINGS` docstring), so the read window
+        starts *before* live-forward ever began and runs through to
+        whatever Telethon returns (capped by `iter_history`'s own
+        `_HISTORY_LIMIT` safety valve) — "surfaces older-than-live-forward
+        configs" (TASKS.md T26 AC). The window's tail end necessarily
+        overlaps everything catch-up/live-forward already read since boot;
+        that overlap is intentional, not a bug — `upsert_working_proxies`'s
+        dedup-by-identity makes re-reading an already-known config a
+        harmless refresh, never a duplicate row (PLAN C5: "dedup makes
+        re-reads no-ops").
+
+        Deliberately does NOT bump `channels.last_scanned`/`configs_found`
+        — same precedent `_handle_new_message_unsafe` already sets for "a
+        read outside the catch-up window": that bookkeeping belongs only to
+        `run_scan()`'s own "history since `last_scanned`" watermark, and
+        touching it here on a user-chosen, possibly-overlapping window
+        could make a future catch-up scan skip real history instead of
+        re-reading it. Also deliberately skips T24's stage-c speed test —
+        that stage is scoped to the catch-up path only (see
+        `_speed_test_top_n`'s docstring), and neither TASKS.md T26 nor
+        PLAN C5 asks for it here.
+        """
+        self._state = "backfilling"
+        self._channel = None
+        self._tested = 0
+        self._total = 0
+        self._publish_status()
+        try:
+            all_channels = await asyncio.to_thread(repo.list_channels, self._conn)
+            channels = [c for c in all_channels if c.enabled]
+            if not channels:
+                logger.info("scheduler.backfill_no_enabled_channels")
+                return
+
+            settings = await asyncio.to_thread(repo.get_all_settings, self._conn)
+            test_workers = int(settings["test_workers"])
+            connect_timeout_s = float(settings["connect_timeout_s"])
+            probe_timeout_s = float(settings["probe_timeout_s"])
+            probe_url = settings["probe_url"]
+
+            live_forward_started_at = await asyncio.to_thread(
+                repo.get_setting, self._conn, "live_forward_started_at"
+            )
+            since = (
+                int(live_forward_started_at) - minutes * 60
+                if live_forward_started_at is not None
+                else None
+            )
+
+            per_channel_configs: dict[int, list[ParsedConfig]] = {}
+            for channel in channels:
+                self._channel = channel.id
+                self._publish_status()
+                try:
+                    messages = await self._telegram.iter_history(channel.id, since)
+                except Exception:
+                    # Same per-channel resilience as _run_scan_body (ARCH
+                    # §7): one channel's read failure is logged and
+                    # skipped, the rest of the backfill continues.
+                    logger.exception(
+                        "scheduler.backfill_channel_history_failed channel=%s", channel.id
+                    )
+                    continue
+                parsed: list[ParsedConfig] = []
+                for text in messages:
+                    parsed.extend(extract_configs(text))
+                per_channel_configs[channel.id] = parsed
+            self._channel = None
+
+            # Same cross-channel dedup-before-testing as _run_scan_body: an
+            # identity read from two channels this batch is tested/persisted
+            # once, first-channel-in-stable-order wins for `first_channel`.
+            unique_by_identity: dict[str, ParsedConfig] = {}
+            first_channel_by_identity: dict[str, int] = {}
+            for channel_id, parsed in per_channel_configs.items():
+                for cfg in parsed:
+                    if cfg.identity not in unique_by_identity:
+                        unique_by_identity[cfg.identity] = cfg
+                        first_channel_by_identity[cfg.identity] = channel_id
+
+            unique_configs = list(unique_by_identity.values())
+            self._total = len(unique_configs)
+            self._tested = 0
+            self._publish_status()
+            results: list[TestResult] = []
+            if unique_configs:
+                results = await test_configs(
+                    unique_configs,
+                    xray_bin=self._xray_bin,
+                    test_workers=test_workers,
+                    connect_timeout_s=connect_timeout_s,
+                    probe_timeout_s=probe_timeout_s,
+                    probe_url=probe_url,
+                )
+            self._tested = len(results)
+            self._publish_status()
+
+            working_results = [result for result in results if result.status == "working"]
+            country_codes = await self._country_codes_for(working_results)
+            now = int(time.time())
+            working_upserts = [
+                repo.ProxyUpsert(
+                    identity=result.identity,
+                    raw_uri=unique_by_identity[result.identity].raw_uri,
+                    protocol=unique_by_identity[result.identity].protocol,
+                    address=unique_by_identity[result.identity].address,
+                    port=unique_by_identity[result.identity].port,
+                    remark=unique_by_identity[result.identity].remark,
+                    transport=unique_by_identity[result.identity].transport,
+                    security=unique_by_identity[result.identity].security,
+                    latency_ms=result.latency_ms,
+                    country_code=country_code,
+                    first_channel=first_channel_by_identity[result.identity],
+                    first_seen=now,
+                    last_tested=now,
+                )
+                for result, country_code in zip(working_results, country_codes, strict=True)
+            ]
+            inserted = 0
+            if working_upserts:
+                inserted = await asyncio.to_thread(
+                    repo.upsert_working_proxies, self._conn, working_upserts
+                )
+                touched_identities = {u.identity for u in working_upserts}
+                working_rows = await asyncio.to_thread(
+                    repo.list_proxies, self._conn, status="working"
+                )
+                for row in working_rows:
+                    if row.identity in touched_identities:
+                        self._publish("proxy_upsert", _proxy_row_to_upsert_payload(row))
+
+            logger.info(
+                "scheduler.backfill_done channels=%d minutes=%d configs=%d working=%d inserted=%d",
+                len(per_channel_configs),
+                minutes,
+                len(unique_configs),
+                len(working_results),
+                inserted,
+            )
+        finally:
+            self._state = "idle"
+            self._channel = None
+            self._tested = 0
+            self._total = 0
+            self._publish_status()

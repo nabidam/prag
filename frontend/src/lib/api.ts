@@ -452,6 +452,31 @@ export function useStartScan(): UseMutationResult<ScanStartResult, ApiError, voi
   });
 }
 
+/** POST /api/backfill {minutes} — M2's Start/Queue backfill primary action
+ * (T26, VR-8 1-10080 minutes client-side-mirrored in BackfillModal.tsx;
+ * the backend re-validates the same range and 400s `invalid_minutes` on a
+ * mismatch). `202 {status:"started"|"queued"}` — same response shape as
+ * `useStartScan` above, `queued` meaning the backfill will run once the
+ * in-flight scan finishes (ARCH §4/UX.md M2), not that it was dropped.
+ * Not in TASKS.md T26's predicted file list (only routes.py/models.py/
+ * scheduler/loop.py + the two frontend files were), but CONVENTIONS.md's
+ * "all REST access through lib/api.ts hooks, no fetch in components" rule
+ * still applies — same authorized-deviation shape T21/T25 already
+ * documented for this file. */
+export function useStartBackfill(): UseMutationResult<ScanStartResult, ApiError, { minutes: number }> {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (body) =>
+      apiFetch<ScanStartResult>("/api/backfill", {
+        method: "POST",
+        body: JSON.stringify(body),
+      }),
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: SCAN_STATUS_KEY });
+    },
+  });
+}
+
 // ---------------------------------------------------------------------------
 // Settings (ARCH §4 "Settings" table; S3 Settings page, TASKS.md T25). Shapes
 // defined here rather than lib/types.ts, same convention the sections above

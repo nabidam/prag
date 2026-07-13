@@ -685,3 +685,149 @@ async def test_run_scan_speedtest_top_n_zero_disables_speed_test_entirely(
     rows = repo.list_proxies(db_conn, status="working")
     assert len(rows) == 2
     assert all(row.speed_kbps is None for row in rows)
+
+
+# --- T26: run_backfill ------------------------------------------------------
+
+
+async def test_run_backfill_reads_since_live_forward_started_at_minus_minutes(
+    db_conn: sqlite3.Connection, db_path: Path
+) -> None:
+    _seed_channel(db_conn, 1001, "Channel A")
+    telegram = FakeTelegramService()
+
+    live_forward_started_at = int(repo.get_setting(db_conn, "live_forward_started_at") or "0")
+    scheduler = Scheduler(telegram, db_conn, xray_bin=Path("/fake/xray"))  # type: ignore[arg-type]
+    await scheduler.run_backfill(60)
+
+    assert telegram.calls == [(1001, live_forward_started_at - 60 * 60)]
+
+
+async def test_run_backfill_only_reads_enabled_channels(
+    db_conn: sqlite3.Connection, db_path: Path
+) -> None:
+    _seed_channel(db_conn, 1001, "Enabled", enabled=True)
+    _seed_channel(db_conn, 2002, "Disabled", enabled=False)
+    telegram = FakeTelegramService()
+
+    scheduler = Scheduler(telegram, db_conn, xray_bin=Path("/fake/xray"))  # type: ignore[arg-type]
+    await scheduler.run_backfill(60)
+
+    assert [call[0] for call in telegram.calls] == [1001]
+
+
+async def test_run_backfill_persists_working_and_dedupes_across_channels(
+    db_conn: sqlite3.Connection,
+    db_path: Path,
+    vmess_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _seed_channel(db_conn, 1001, "Channel A")
+    _seed_channel(db_conn, 2002, "Channel B")
+    telegram = FakeTelegramService()
+    # The same config surfaces in both channels' backfilled history — must
+    # persist as exactly one row (same cross-channel dedup as run_scan()).
+    telegram.history = {1001: [vmess_uri], 2002: [vmess_uri]}
+    _all_working_fake_test_configs(monkeypatch)
+
+    scheduler = Scheduler(telegram, db_conn, xray_bin=Path("/fake/xray"))  # type: ignore[arg-type]
+    await scheduler.run_backfill(60)
+
+    assert _proxy_count(db_conn) == 1
+    rows = repo.list_proxies(db_conn, status="working")
+    assert rows[0].status == "working"
+
+
+async def test_run_backfill_does_not_bump_channel_last_scanned_or_configs_found(
+    db_conn: sqlite3.Connection,
+    db_path: Path,
+    vmess_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _seed_channel(db_conn, 1001, "Channel A")
+    telegram = FakeTelegramService()
+    telegram.history = {1001: [vmess_uri]}
+    _all_working_fake_test_configs(monkeypatch)
+
+    assert _last_scanned(db_conn, 1001) is None
+    assert _configs_found(db_conn, 1001) == 0
+
+    scheduler = Scheduler(telegram, db_conn, xray_bin=Path("/fake/xray"))  # type: ignore[arg-type]
+    await scheduler.run_backfill(60)
+
+    # Backfill reads a separate, user-chosen window — it must never advance
+    # run_scan()'s own "history since last_scanned" catch-up watermark.
+    assert _last_scanned(db_conn, 1001) is None
+    assert _configs_found(db_conn, 1001) == 0
+    assert _proxy_count(db_conn) == 1
+
+
+async def test_run_backfill_state_transitions_to_backfilling_then_idle(
+    db_conn: sqlite3.Connection, db_path: Path
+) -> None:
+    _seed_channel(db_conn, 1001, "Channel A")
+    telegram = FakeTelegramService()
+    block = asyncio.Event()
+    telegram.block_on(block)
+
+    scheduler = Scheduler(telegram, db_conn, xray_bin=Path("/fake/xray"))  # type: ignore[arg-type]
+    assert scheduler.state == "idle"
+    task = asyncio.create_task(scheduler.run_backfill(60))
+
+    for _ in range(1000):
+        if telegram.calls:
+            break
+        await asyncio.sleep(0)
+    else:
+        pytest.fail("backfill never reached the blocked telegram call")
+    assert scheduler.state == "backfilling"
+
+    block.set()
+    await task
+    assert scheduler.state == "idle"
+
+
+async def test_run_backfill_waits_for_a_running_scan_to_finish_before_running(
+    db_conn: sqlite3.Connection,
+    db_path: Path,
+    vmess_uri: str,
+    vless_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _seed_channel(db_conn, 1001, "Channel A")
+    telegram = FakeTelegramService()
+    telegram.history = {1001: [vmess_uri]}
+    _all_working_fake_test_configs(monkeypatch)
+
+    block = asyncio.Event()
+    telegram.block_on(block)
+
+    scheduler = Scheduler(telegram, db_conn, xray_bin=Path("/fake/xray"))  # type: ignore[arg-type]
+    scan_task = asyncio.create_task(scheduler.run_scan())
+
+    for _ in range(1000):
+        if telegram.calls:
+            break
+        await asyncio.sleep(0)
+    else:
+        pytest.fail("scan never reached the blocked telegram call")
+    assert scheduler.is_scanning is True
+
+    # Unlike run_scan()'s own no-op-when-busy queue, a backfill requested
+    # while the scan holds the lock genuinely waits (blocking lock acquire)
+    # rather than being dropped — this task must still be running (not yet
+    # returned) once the underlying scan is unblocked and awaited below.
+    backfill_task = asyncio.create_task(scheduler.run_backfill(60))
+    await asyncio.sleep(0)
+    assert not backfill_task.done()
+
+    block.set()
+    await scan_task
+    await backfill_task
+
+    # The backfill's own telegram.iter_history call (channel 1001, backfill
+    # window) landed after the scan's — proof it actually ran, not just
+    # returned "queued" and got dropped.
+    assert len(telegram.calls) == 2
+    assert scheduler.is_scanning is False
+    assert scheduler.state == "idle"
