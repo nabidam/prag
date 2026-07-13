@@ -78,7 +78,21 @@ def set_channels_enabled(
 
 ---
 
-## Task 2 — Backend: `PATCH /api/channels/bulk` route + models
+## Task 2 — Backend: `PATCH /api/channels/bulk` route + models — DONE (030edc4)
+
+**Verification evidence:** `test_patch_channels_bulk_enables_all_and_get_reflects`,
+`test_patch_channels_bulk_with_missing_id_returns_404_and_no_half_update`, and
+`test_patch_channels_bulk_without_session_returns_401_no_session`
+(backend/tests/test_channels_routes.py) drive the real endpoint via
+`TestClient`: a 2-id batch returns `200 {"updated":[101,202]}` and a
+follow-up `GET /api/channels` reflects both flipped; a `[101, 9999]` batch
+returns `404 not_found` and a follow-up `GET` shows channel 101's `enabled`
+unchanged from before the call (the route checks `missing_ids` via
+`repo.list_channels` before ever calling `set_channels_enabled`, so no
+half-update occurs); no session returns `401 no_session`. Full suite:
+`pytest` — 115 passed (same 46 pre-existing async-timing/binary failures in
+test_engine/test_scheduler*/test_events/test_telegram_client/test_xray as
+before this change, none in api/routes/models/repo).
 
 **Objective:** New endpoint applying Task 1's repo function, all-or-nothing
 on missing ids (matches single-channel `404 not_found` contract).
