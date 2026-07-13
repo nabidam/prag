@@ -31,6 +31,7 @@ from fastapi import APIRouter, FastAPI, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, PlainTextResponse
 
+from app import db
 from app.api.models import (
     AuthStatusResponse,
     BackfillRequest,
@@ -475,7 +476,7 @@ async def get_settings_endpoint(request: Request) -> SettingsResponse:
     wide table").
     """
     conn = _db(request)
-    values = await asyncio.to_thread(repo.get_all_settings, conn)
+    values = await db.to_thread(repo.get_all_settings, conn)
     return _to_settings_response(values)
 
 
@@ -489,7 +490,7 @@ async def put_settings(body: SettingsRequest, request: Request) -> SettingsRespo
     re-reads settings fresh at the start of every cycle, never mid-cycle.
     """
     conn = _db(request)
-    await asyncio.to_thread(
+    await db.to_thread(
         repo.set_settings,
         conn,
         {
@@ -501,7 +502,7 @@ async def put_settings(body: SettingsRequest, request: Request) -> SettingsRespo
             "speedtest_top_n": str(body.speedtest_top_n),
         },
     )
-    values = await asyncio.to_thread(repo.get_all_settings, conn)
+    values = await db.to_thread(repo.get_all_settings, conn)
     return _to_settings_response(values)
 
 

@@ -85,6 +85,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
 
+from app import db
 from app.api.events import EventHub
 from app.geo.lookup import country_for_ip
 from app.parser.extract import extract_configs
@@ -423,7 +424,7 @@ class Scheduler:
         each channel's history; `self._state`/`self._total`/`self._tested`
         around the test phase) layered in.
         """
-        all_channels = await asyncio.to_thread(repo.list_channels, self._conn)
+        all_channels = await db.to_thread(repo.list_channels, self._conn)
         channels = [c for c in all_channels if c.enabled]
         if not channels:
             logger.info("scheduler.scan_no_enabled_channels")
@@ -436,7 +437,7 @@ class Scheduler:
                 dead=0,
             )
 
-        settings = await asyncio.to_thread(repo.get_all_settings, self._conn)
+        settings = await db.to_thread(repo.get_all_settings, self._conn)
         test_workers = int(settings["test_workers"])
         connect_timeout_s = float(settings["connect_timeout_s"])
         probe_timeout_s = float(settings["probe_timeout_s"])
@@ -547,7 +548,7 @@ class Scheduler:
 
         inserted = 0
         if working_upserts:
-            inserted = await asyncio.to_thread(
+            inserted = await db.to_thread(
                 repo.upsert_working_proxies, self._conn, working_upserts
             )
             # T15: one `proxy_upsert` WS frame per resolved (working)
@@ -560,7 +561,7 @@ class Scheduler:
             # working table can already hold untouched rows from earlier
             # scans that must not be re-broadcast.
             touched_identities = {u.identity for u in working_upserts}
-            working_rows = await asyncio.to_thread(
+            working_rows = await db.to_thread(
                 repo.list_proxies, self._conn, status="working"
             )
             for row in working_rows:
@@ -568,7 +569,7 @@ class Scheduler:
                     self._publish("proxy_upsert", _proxy_row_to_upsert_payload(row))
 
         for channel_id, parsed in per_channel_configs.items():
-            await asyncio.to_thread(
+            await db.to_thread(
                 repo.bump_channel_scan_stats,
                 self._conn,
                 channel_id,
@@ -629,7 +630,7 @@ class Scheduler:
         `main.py`'s `task.cancel()` + await a clean shutdown.
         """
         while True:
-            interval_min = await asyncio.to_thread(_read_scan_interval_min, self._conn)
+            interval_min = await db.to_thread(_read_scan_interval_min, self._conn)
             self._next_scan_at = int(time.time()) + interval_min * 60
             self._publish_status()
             await asyncio.sleep(interval_min * 60)
@@ -700,7 +701,7 @@ class Scheduler:
         """
         self._state = "revalidating"
         self._channel = None
-        working_rows = await asyncio.to_thread(repo.list_proxies, self._conn, status="working")
+        working_rows = await db.to_thread(repo.list_proxies, self._conn, status="working")
 
         configs_by_identity: dict[str, ParsedConfig] = {}
         rows_by_identity: dict[str, repo.ProxyRow] = {}
@@ -725,7 +726,7 @@ class Scheduler:
         if not configs_by_identity:
             return
 
-        settings = await asyncio.to_thread(repo.get_all_settings, self._conn)
+        settings = await db.to_thread(repo.get_all_settings, self._conn)
         results = await test_configs(
             list(configs_by_identity.values()),
             xray_bin=self._xray_bin,
@@ -757,7 +758,7 @@ class Scheduler:
         for result in results:
             row = rows_by_identity[result.identity]
             if result.status == "dead":
-                dead_id = await asyncio.to_thread(
+                dead_id = await db.to_thread(
                     repo.mark_proxy_dead, self._conn, result.identity, tested_at=now
                 )
                 if dead_id is not None:
@@ -789,9 +790,9 @@ class Scheduler:
             # function's docstring); re-publish proxy_upsert for exactly
             # the rows this revalidation batch touched, same pattern the
             # catch-up phase uses above.
-            await asyncio.to_thread(repo.upsert_working_proxies, self._conn, still_working)
+            await db.to_thread(repo.upsert_working_proxies, self._conn, still_working)
             touched = {u.identity for u in still_working}
-            refreshed_rows = await asyncio.to_thread(
+            refreshed_rows = await db.to_thread(
                 repo.list_proxies, self._conn, status="working"
             )
             for row in refreshed_rows:
@@ -842,7 +843,7 @@ class Scheduler:
         """The actual live-forward body; see `handle_new_message` for the
         try/except boundary around this.
         """
-        channels = await asyncio.to_thread(repo.list_channels, self._conn)
+        channels = await db.to_thread(repo.list_channels, self._conn)
         enabled_ids = {c.id for c in channels if c.enabled}
         if chat_id not in enabled_ids:
             return
@@ -851,7 +852,7 @@ class Scheduler:
         if not configs:
             return
 
-        settings = await asyncio.to_thread(repo.get_all_settings, self._conn)
+        settings = await db.to_thread(repo.get_all_settings, self._conn)
         results = await test_configs(
             configs,
             xray_bin=self._xray_bin,
@@ -887,9 +888,9 @@ class Scheduler:
         if not working_upserts:
             return
 
-        await asyncio.to_thread(repo.upsert_working_proxies, self._conn, working_upserts)
+        await db.to_thread(repo.upsert_working_proxies, self._conn, working_upserts)
         touched = {u.identity for u in working_upserts}
-        working_rows = await asyncio.to_thread(repo.list_proxies, self._conn, status="working")
+        working_rows = await db.to_thread(repo.list_proxies, self._conn, status="working")
         for row in working_rows:
             if row.identity in touched:
                 self._publish("proxy_upsert", _proxy_row_to_upsert_payload(row))
@@ -950,19 +951,19 @@ class Scheduler:
         self._total = 0
         self._publish_status()
         try:
-            all_channels = await asyncio.to_thread(repo.list_channels, self._conn)
+            all_channels = await db.to_thread(repo.list_channels, self._conn)
             channels = [c for c in all_channels if c.enabled]
             if not channels:
                 logger.info("scheduler.backfill_no_enabled_channels")
                 return
 
-            settings = await asyncio.to_thread(repo.get_all_settings, self._conn)
+            settings = await db.to_thread(repo.get_all_settings, self._conn)
             test_workers = int(settings["test_workers"])
             connect_timeout_s = float(settings["connect_timeout_s"])
             probe_timeout_s = float(settings["probe_timeout_s"])
             probe_url = settings["probe_url"]
 
-            live_forward_started_at = await asyncio.to_thread(
+            live_forward_started_at = await db.to_thread(
                 repo.get_setting, self._conn, "live_forward_started_at"
             )
             since = (
@@ -1042,11 +1043,11 @@ class Scheduler:
             ]
             inserted = 0
             if working_upserts:
-                inserted = await asyncio.to_thread(
+                inserted = await db.to_thread(
                     repo.upsert_working_proxies, self._conn, working_upserts
                 )
                 touched_identities = {u.identity for u in working_upserts}
-                working_rows = await asyncio.to_thread(
+                working_rows = await db.to_thread(
                     repo.list_proxies, self._conn, status="working"
                 )
                 for row in working_rows:
