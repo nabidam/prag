@@ -16,9 +16,11 @@ RUN npm run build
 # Pinned release, fetched at build time rather than vendored in git (keeps
 # a 30MB+ binary out of repo history; FILE_STRUCTURE.md's assets/ describes
 # what ends up baked into the image, not what's checked into source).
-FROM alpine:3.20 AS xray
+FROM debian:bookworm-slim AS xray
 ARG XRAY_VERSION=v26.3.27
-RUN apk add --no-cache curl unzip \
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends ca-certificates curl unzip \
+ && rm -rf /var/lib/apt/lists/* \
  && curl -fsSL -o /tmp/xray.zip \
       "https://github.com/XTLS/Xray-core/releases/download/${XRAY_VERSION}/Xray-linux-64.zip" \
  && unzip -q /tmp/xray.zip -d /tmp/xray \
@@ -33,9 +35,11 @@ RUN apk add --no-cache curl unzip \
 # geo-miss (neutral flag, ARCHITECTURE.md §7 EC-10) rather than raising, so
 # the app still runs — only real country flags are deferred until a key is
 # supplied and the image rebuilt.
-FROM alpine:3.20 AS geolite
+FROM debian:bookworm-slim AS geolite
 ARG MAXMIND_LICENSE_KEY=
-RUN apk add --no-cache curl tar \
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends ca-certificates curl tar \
+ && rm -rf /var/lib/apt/lists/* \
  && if [ -n "$MAXMIND_LICENSE_KEY" ]; then \
       curl -fsSL -o /tmp/geolite.tar.gz \
         "https://download.maxmind.com/app/geoip_download?edition_id=GeoLite2-Country&license_key=${MAXMIND_LICENSE_KEY}&suffix=tar.gz" \
