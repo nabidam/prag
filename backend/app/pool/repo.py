@@ -345,6 +345,41 @@ def mark_proxy_dead(conn: sqlite3.Connection, identity: str, *, tested_at: int) 
     return proxy_id
 
 
+def mark_proxy_tested_dead(
+    conn: sqlite3.Connection, identity: str, *, tested_at: int
+) -> int | None:
+    """Flip a proxy to `dead` on a manual-test failure (003 Task 1), from
+    **any** status except `blacklisted` — a sibling of `mark_proxy_dead`
+    above but without that function's `status = 'working'` restriction,
+    because a manual test's selected batch may include `untested`/`dead`
+    rows too (the scheduler's automatic revalidation only ever re-tests
+    `working` rows, but a user can manually re-test anything).
+
+    Never touches a `blacklisted` row, same as `mark_proxy_dead` never
+    resurrects/reclassifies one — user intent to blacklist a proxy is
+    preserved regardless of how it tests. Same SELECT-then-UPDATE shape
+    (not `UPDATE ... RETURNING`) for the same SQLite-build-compatibility
+    reasoning `mark_proxy_dead` documents, and the same `fail_count`+1 /
+    `last_tested` bookkeeping.
+
+    Returns the row's `id` if a non-blacklisted row was flipped, else
+    `None` (identity not found, or found but `blacklisted`).
+    """
+    row = conn.execute(
+        "SELECT id FROM proxies WHERE identity = ? AND status != 'blacklisted'", (identity,)
+    ).fetchone()
+    if row is None:
+        return None
+    proxy_id = int(row["id"])
+    conn.execute(
+        "UPDATE proxies SET status = 'dead', last_tested = ?, fail_count = fail_count + 1 "
+        "WHERE id = ?",
+        (tested_at, proxy_id),
+    )
+    conn.commit()
+    return proxy_id
+
+
 @dataclass(frozen=True)
 class ProxyRow:
     """One `proxies` row (ARCH §3 columns) — backs `GET /api/proxies` (T12).
@@ -448,6 +483,58 @@ def list_proxies(
         ORDER BY p.pinned DESC, {sort_column} {order_dir}
         """,
         params,
+    ).fetchall()
+    return [
+        ProxyRow(
+            id=row["id"],
+            identity=row["identity"],
+            raw_uri=row["raw_uri"],
+            protocol=row["protocol"],
+            address=row["address"],
+            port=row["port"],
+            remark=row["remark"],
+            transport=row["transport"],
+            security=row["security"],
+            status=row["status"],
+            latency_ms=row["latency_ms"],
+            speed_kbps=row["speed_kbps"],
+            country_code=row["country_code"],
+            pinned=bool(row["pinned"]),
+            first_channel=row["first_channel"],
+            first_channel_title=row["first_channel_title"],
+            first_seen=row["first_seen"],
+            last_tested=row["last_tested"],
+            fail_count=row["fail_count"],
+        )
+        for row in rows
+    ]
+
+
+def list_proxies_by_ids(conn: sqlite3.Connection, ids: Sequence[int]) -> list[ProxyRow]:
+    """Return the `ProxyRow`s whose `id` is in `ids`, any status (003 Task
+    1) — backs the manual-test batch: the scheduler reparses/re-tests an
+    explicit id set regardless of prior status, and the route diffs the
+    returned rows' ids against the request to 404 all-or-nothing on any
+    missing id (same existing-id-diff shape `set_channels_enabled` uses off
+    `list_channels`, repo.py above).
+
+    A nonexistent id is simply omitted from the result (no raise) — the
+    caller is responsible for detecting that omission.
+    """
+    if not ids:
+        return []
+    placeholders = ",".join("?" for _ in ids)
+    rows = conn.execute(
+        f"""
+        SELECT p.id, p.identity, p.raw_uri, p.protocol, p.address, p.port, p.remark,
+               p.transport, p.security, p.status, p.latency_ms, p.speed_kbps,
+               p.country_code, p.pinned, p.first_channel, c.title AS first_channel_title,
+               p.first_seen, p.last_tested, p.fail_count
+        FROM proxies p
+        LEFT JOIN channels c ON c.id = p.first_channel
+        WHERE p.id IN ({placeholders})
+        """,
+        list(ids),
     ).fetchall()
     return [
         ProxyRow(
