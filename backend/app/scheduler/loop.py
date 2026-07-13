@@ -72,6 +72,24 @@ minutes window read via the same `iter_history` seam `_run_scan_body`
 already uses, blocking on the single-scan lock so a backfill requested
 while a scan is running genuinely runs after it (see `run_backfill`'s own
 docstring for why that's a different queue shape than `run_scan()`'s).
+
+003 Task 2 adds the manual-test path (`run_manual_test()` /
+`_run_manual_test_body()`, `POST /api/proxies/test`): a scoped revalidation
+over an explicit, user-selected proxy-id set (any status, not just
+`working`), reusing `revalidate_working_set`'s reparse -> test ->
+dead/upsert shape but keyed off `repo.list_proxies_by_ids` instead of "the
+whole working table", and `run_backfill`'s blocking single-scan-lock
+acquire (queue behind a running scan/backfill, never dropped). Reuses the
+existing `"testing"` phase literal — no new `state` value, since this is,
+mechanically, the same kind of parse->test->persist batch the `testing`
+state already names. `mode="speed"` forces stage-c speed-testing on the
+WHOLE selected working subset, bypassing `_speed_test_top_n`'s gate
+entirely (that gate is a catch-up-only heuristic for picking a scorable
+subset out of a big scan batch; a manual test's batch is already the exact
+set the user asked to speed-test). Failures use `repo.mark_proxy_tested_dead`
+(Task 1), not `mark_proxy_dead` — the selected set may include
+`untested`/already-`dead` rows that `mark_proxy_dead`'s `status='working'`
+guard would silently ignore.
 """
 
 from __future__ import annotations
@@ -548,9 +566,7 @@ class Scheduler:
 
         inserted = 0
         if working_upserts:
-            inserted = await db.to_thread(
-                repo.upsert_working_proxies, self._conn, working_upserts
-            )
+            inserted = await db.to_thread(repo.upsert_working_proxies, self._conn, working_upserts)
             # T15: one `proxy_upsert` WS frame per resolved (working)
             # proxy this scan (AC-1). Simplest interpretation that stays
             # inside this task's file scope (engine.py is explicitly not
@@ -561,9 +577,7 @@ class Scheduler:
             # working table can already hold untouched rows from earlier
             # scans that must not be re-broadcast.
             touched_identities = {u.identity for u in working_upserts}
-            working_rows = await db.to_thread(
-                repo.list_proxies, self._conn, status="working"
-            )
+            working_rows = await db.to_thread(repo.list_proxies, self._conn, status="working")
             for row in working_rows:
                 if row.identity in touched_identities:
                     self._publish("proxy_upsert", _proxy_row_to_upsert_payload(row))
@@ -792,9 +806,7 @@ class Scheduler:
             # catch-up phase uses above.
             await db.to_thread(repo.upsert_working_proxies, self._conn, still_working)
             touched = {u.identity for u in still_working}
-            refreshed_rows = await db.to_thread(
-                repo.list_proxies, self._conn, status="working"
-            )
+            refreshed_rows = await db.to_thread(repo.list_proxies, self._conn, status="working")
             for row in refreshed_rows:
                 if row.identity in touched:
                     self._publish("proxy_upsert", _proxy_row_to_upsert_payload(row))
@@ -1047,9 +1059,7 @@ class Scheduler:
                     repo.upsert_working_proxies, self._conn, working_upserts
                 )
                 touched_identities = {u.identity for u in working_upserts}
-                working_rows = await db.to_thread(
-                    repo.list_proxies, self._conn, status="working"
-                )
+                working_rows = await db.to_thread(repo.list_proxies, self._conn, status="working")
                 for row in working_rows:
                     if row.identity in touched_identities:
                         self._publish("proxy_upsert", _proxy_row_to_upsert_payload(row))
@@ -1061,6 +1071,183 @@ class Scheduler:
                 len(unique_configs),
                 len(working_results),
                 inserted,
+            )
+        finally:
+            self._state = "idle"
+            self._channel = None
+            self._tested = 0
+            self._total = 0
+            self._publish_status()
+
+    # --- 003 Task 2: user-triggered manual test over selected proxy ids --
+
+    async def run_manual_test(
+        self, proxy_ids: Sequence[int], mode: Literal["latency", "speed"]
+    ) -> None:
+        """The manual-test path (`POST /api/proxies/test`, 003 SPEC.md).
+
+        Blocks on the single-scan lock — exactly `run_backfill`'s shape,
+        NOT `run_scan()`'s non-blocking check-then-bail: a manual test
+        requested while a scan/backfill/periodic cycle holds the lock sits
+        in the lock's FIFO wait queue and starts the moment that holder's
+        `finally` releases it (`api/routes.py::start_manual_test` decides
+        the `202 started/queued` HTTP wording off a pre-fire `is_scanning`
+        snapshot, same race-free pattern `POST /api/scan`/`POST
+        /api/backfill` already use — this method's own job is only ever
+        "eventually run it once").
+        """
+        async with self._lock:
+            await self._run_manual_test_body(proxy_ids, mode)
+
+    async def _run_manual_test_body(
+        self, proxy_ids: Sequence[int], mode: Literal["latency", "speed"]
+    ) -> None:
+        """The actual manual-test body; see `run_manual_test` for the lock
+        boundary around this. Mirrors `revalidate_working_set`'s
+        reparse -> test -> dead/upsert shape (see that method's docstring
+        for why re-parsing each row's stored `raw_uri` is lossless), but
+        over the explicit `proxy_ids` batch (`repo.list_proxies_by_ids`,
+        any status) instead of "every currently `working` row".
+        """
+        self._state = "testing"
+        self._channel = None
+        self._tested = 0
+        self._total = 0
+        self._publish_status()
+        try:
+            rows = await db.to_thread(repo.list_proxies_by_ids, self._conn, list(proxy_ids))
+
+            configs_by_identity: dict[str, ParsedConfig] = {}
+            rows_by_identity: dict[str, repo.ProxyRow] = {}
+            for row in rows:
+                parsed = extract_configs(row.raw_uri)
+                if not parsed:
+                    # Defensive, shouldn't happen (parser is deterministic
+                    # over the same stored bytes) — skipped rather than
+                    # crashing the batch, same precedent
+                    # `revalidate_working_set` sets (ARCH §7).
+                    logger.warning(
+                        "scheduler.manual_test_reparse_failed id=%s identity=%s",
+                        row.id,
+                        row.identity,
+                    )
+                    continue
+                cfg = parsed[0]
+                configs_by_identity[cfg.identity] = cfg
+                rows_by_identity[cfg.identity] = row
+
+            self._total = len(configs_by_identity)
+            self._tested = 0
+            self._publish_status()
+            if not configs_by_identity:
+                return
+
+            settings = await db.to_thread(repo.get_all_settings, self._conn)
+            test_workers = int(settings["test_workers"])
+            connect_timeout_s = float(settings["connect_timeout_s"])
+            probe_timeout_s = float(settings["probe_timeout_s"])
+            probe_url = settings["probe_url"]
+
+            results = await test_configs(
+                list(configs_by_identity.values()),
+                xray_bin=self._xray_bin,
+                test_workers=test_workers,
+                connect_timeout_s=connect_timeout_s,
+                probe_timeout_s=probe_timeout_s,
+                probe_url=probe_url,
+            )
+            self._tested = len(results)
+            self._publish_status()
+
+            now = int(time.time())
+            working_results = [result for result in results if result.status != "dead"]
+            country_by_identity = dict(
+                zip(
+                    (result.identity for result in working_results),
+                    await self._country_codes_for(working_results),
+                    strict=True,
+                )
+            )
+
+            # `mode == "speed"` forces stage-c on the WHOLE selected working
+            # subset — deliberately bypassing `_speed_test_top_n`'s gate
+            # (that gate ranks/samples a big catch-up batch; here the user
+            # already chose the exact batch to speed-test). Latency mode
+            # leaves this dict empty, so every `ProxyUpsert` below gets
+            # `speed_kbps=None` via `.get()` — the same "refreshed, not
+            # preserved" semantics `revalidate_working_set` already has for
+            # every field `upsert_working_proxies` refreshes on conflict.
+            speed_by_identity: dict[str, int] = {}
+            if mode == "speed" and working_results:
+                speed_configs = [configs_by_identity[result.identity] for result in working_results]
+                speed_results = await speed_test_configs(
+                    speed_configs,
+                    xray_bin=self._xray_bin,
+                    test_workers=test_workers,
+                    connect_timeout_s=connect_timeout_s,
+                    probe_timeout_s=probe_timeout_s,
+                    probe_url=probe_url,
+                )
+                speed_by_identity = {
+                    result.identity: result.speed_kbps
+                    for result in speed_results
+                    if result.speed_kbps is not None
+                }
+
+            working_upserts: list[repo.ProxyUpsert] = []
+            for result in working_results:
+                row = rows_by_identity[result.identity]
+                cfg = configs_by_identity[result.identity]
+                working_upserts.append(
+                    repo.ProxyUpsert(
+                        identity=result.identity,
+                        raw_uri=cfg.raw_uri,
+                        protocol=cfg.protocol,
+                        address=cfg.address,
+                        port=cfg.port,
+                        remark=cfg.remark,
+                        transport=cfg.transport,
+                        security=cfg.security,
+                        latency_ms=result.latency_ms,
+                        speed_kbps=speed_by_identity.get(result.identity),
+                        country_code=country_by_identity[result.identity],
+                        first_channel=row.first_channel,
+                        first_seen=row.first_seen,
+                        last_tested=now,
+                    )
+                )
+
+            if working_upserts:
+                await db.to_thread(repo.upsert_working_proxies, self._conn, working_upserts)
+                # One `proxy_upsert` per touched row (same publish pattern
+                # `revalidate_working_set`/`_run_scan_body` use) — re-fetched
+                # by the ORIGINAL row ids (known up front, unlike the
+                # working-table-wide re-list those methods use) since this
+                # batch is already an explicit id set.
+                touched_ids = [rows_by_identity[u.identity].id for u in working_upserts]
+                refreshed_rows = await db.to_thread(
+                    repo.list_proxies_by_ids, self._conn, touched_ids
+                )
+                for row in refreshed_rows:
+                    self._publish("proxy_upsert", _proxy_row_to_upsert_payload(row))
+
+            dropped = 0
+            for result in results:
+                if result.status != "dead":
+                    continue
+                dead_id = await db.to_thread(
+                    repo.mark_proxy_tested_dead, self._conn, result.identity, tested_at=now
+                )
+                if dead_id is not None:
+                    dropped += 1
+                    self._publish("proxy_remove", {"id": dead_id})
+
+            logger.info(
+                "scheduler.manual_test_done mode=%s total=%d working=%d dropped=%d",
+                mode,
+                len(configs_by_identity),
+                len(working_upserts),
+                dropped,
             )
         finally:
             self._state = "idle"
