@@ -459,6 +459,33 @@ export function useSetProxyStatus(): UseMutationResult<
   });
 }
 
+/** POST /api/proxies/test {proxy_ids, mode} — S1 bulk-selection "Test
+ * latency"/"Speed test" actions (003 Task 5). `202 {status:"started"|
+ * "queued"}` — mirrors `useStartScan`'s response shape (`queued` when the
+ * single-scan lock is already held; ARCH §4/003 SPEC). No `onMutate`
+ * optimistic write: unlike `usePinProxy`/`useSetProxyStatus`, a test's
+ * outcome isn't known client-side — the scheduler pushes `proxy_upsert`/
+ * `proxy_remove` over WS as results land (`lib/ws.ts`, already wired into
+ * `PROXIES_KEY`). `onSettled` invalidates `PROXIES_KEY` so the table is
+ * guaranteed fresh even if a WS frame was missed. */
+export function useTestProxies(): UseMutationResult<
+  { status: "started" | "queued" },
+  ApiError,
+  { ids: number[]; mode: "latency" | "speed" }
+> {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: ({ ids, mode }) =>
+      apiFetch<{ status: "started" | "queued" }>("/api/proxies/test", {
+        method: "POST",
+        body: JSON.stringify({ proxy_ids: ids, mode }),
+      }),
+    onSettled: () => {
+      void queryClient.invalidateQueries({ queryKey: PROXIES_KEY });
+    },
+  });
+}
+
 /** GET /api/scan/status — the T13 polled stand-in for the live StatusStrip
  * (T16 replaces this with a WS `status` push; AppShell's StatusStrip slot
  * stays empty until then, ARCH §5). Polls every ~1s while a scan is active
