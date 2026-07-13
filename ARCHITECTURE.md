@@ -238,7 +238,7 @@ App (router; guards on /api/auth/status)
       ├─ Channels (S2)
       │   ├─ ChannelActions   (Scan now → POST /api/scan; Backfill → BackfillModal M2; Refresh → POST /api/channels/refresh)
       │   ├─ ChannelTable     (PATCH /api/channels/{id} on toggle, selection checkboxes)
-      │   └─ BulkActionBar    (PATCH /api/channels/bulk on Enable/Disable selected)
+      │   └─ bulk action bar  (inline in Channels.tsx; PATCH /api/channels/bulk on Enable/Disable selected, shown when ≥1 selected)
       └─ Settings (S3)
           └─ SettingsForm     (GET/PUT /api/settings; inline validation VR-3..9)
 ```
