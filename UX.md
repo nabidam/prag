@@ -10,9 +10,9 @@ Design personality (from SPEC): precise, technical, dense. Patterns adapted from
 
 | Id | Name | Type | Purpose | Entry points |
 |----|------|------|---------|--------------|
-| S1 | Proxies (Dashboard) | Screen | The working pool: proxy table, subscription URL, live status. Home screen. | App open (default route); sidebar "Proxies" |
+| S1 | Proxies (Dashboard) | Screen | The working pool: proxy table (row selection + bulk manual test), subscription URL, live status. Home screen. | App open (default route); sidebar "Proxies" |
 | S2 | Channels | Screen | Manage which Telegram channels/groups are scanned; trigger Scan now / Backfill. | Sidebar "Channels"; S1 empty-state CTA |
-| S3 | Settings | Screen | Program parameters: scan interval, concurrency, timeouts, probe URL, speed-test count. | Sidebar "Settings" |
+| S3 | Settings | Screen | Program parameters: scan interval, concurrency, timeouts, probe URL, speed-test URL, speed-test count. | Sidebar "Settings" |
 | S4 | Telegram Login | Screen (full-page wizard) | Create/renew Telethon session: phone → code → optional 2FA password. | First launch with no session; session-expired banner CTA from any screen |
 | M1 | QR modal | Modal | Show QR of one proxy URI for mobile-client import. | S1 row action "QR" |
 | M2 | Backfill modal | Modal | Choose history window (minutes) and start a backfill scan. | S2 "Backfill" button |
@@ -61,9 +61,12 @@ Regions, top to bottom:
 │ Channels TOOLBAR: [Search…] [Protocol ▾] [Country ▾] [Status ▾]   │
 │ Settings         [☆ pinned only]                 [Columns ▾]      │
 │        ├──────────────────────────────────────────────────────────┤
+│        │ BULK BAR (only when ≥1 selected): 2 selected             │
+│        │   [Test latency] [Speed test] [Deselect all]             │
+│        ├──────────────────────────────────────────────────────────┤
 │        │ PROXY TABLE (fills remaining height, virtual-scrolls)    │
-│        │ ● | 🇩🇪 DE | vless | host:443 | remark | 87ms | ch | 2m │
-│        │ ● | 🇳🇱 NL | vmess | host:8443| remark | 121ms| ch | 5m │
+│        │ ☐ ● | 🇩🇪 DE | vless | host:443 | remark | 87ms | ch | 2m│
+│        │ ☑ ↻ testing… | 🇳🇱 NL | vmess | host:8443| … | ch | 5m  │
 │        │  …   hover row → inline actions: [copy] [QR] [☆] [⊘]     │
 └────────┴──────────────────────────────────────────────────────────┘
 ```
@@ -71,7 +74,8 @@ Regions, top to bottom:
 - **Status strip** (top, persistent): one line — current activity (`Idle`, `Scanning @channel…`, `Testing 34/120`, `Revalidating 12 working…`), next scheduled scan countdown, working-pool count. Live via WebSocket. This is where the eye goes first when a scan is running; otherwise the table is the focal point.
 - **Subscription bar**: the live sub URL (host = configured bind address; default 127.0.0.1) as selectable monospace text, primary action **Copy** (one click, toast confirms). Export ▾ offers "Download .txt" and "Copy all URIs".
 - **Toolbar**: free-text search (matches remark/address/channel), dropdown filters for protocol, country, status (working / dead / untested / blacklisted — default view shows **working only**), pinned-only toggle. Every column sortable by clicking its header; default sort latency ascending, pinned rows always float to top.
-- **Proxy table** (primary region): compact dense rows. Columns: status dot, country flag+code, protocol, address:port, remark (truncated, full on hover), latency ms, speed (only if speed-tested, else "—"), source channel, last-tested relative time. Row hover reveals actions: copy URI, QR (→ M1), pin toggle, blacklist. Blacklist applies immediately (toast confirms — no confirm modal, no undo); review/restore via Status filter → Blacklisted.
+- **Proxy table** (primary region): compact dense rows. Leading **selection checkbox** column + header select-all (scoped to the current filtered/sorted view). Columns: status dot, country flag+code, protocol, address:port, remark (truncated, full on hover), latency ms, speed (only if speed-tested, else "—"), source channel, last-tested relative time. While a manual test runs, the selected rows' status cell shows a transient **`↻ testing…`** badge (WS-driven, cleared on completion/reconnect). Row hover reveals actions: copy URI, QR (→ M1), pin toggle, blacklist. Blacklist applies immediately (toast confirms — no confirm modal, no undo); review/restore via Status filter → Blacklisted.
+- **Bulk test bar** (inline, appears above the table when ≥1 row selected; hidden at 0): selection count + **Test latency** / **Speed test** (both → `POST /api/proxies/test` for the selected ids) + **Deselect all**. Results arrive live over WS (no page reload); selection clears on success. Hidden in the Blacklisted status view (blacklisted proxies never enter a test batch).
 
 States:
 - **Empty (no channels enabled)**: table area shows "No channels enabled yet" + button **Manage channels →** (to S2).
@@ -120,6 +124,7 @@ States:
 │        │   Connect timeout (s)        [ 5 ]           │
 │        │   Probe timeout (s)          [ 10 ]          │
 │        │   Probe URL                  [ https://…  ]  │
+│        │   Speed-test URL             [ https://…  ]  │
 │        │   Speed-test top N           [ 10 ]          │
 │        │                                              │
 │        │              [Save]   (dirty-state only)     │
@@ -200,8 +205,9 @@ Centered modal: "Backfill history" title, one numeric field **Minutes of history
 
 1. User on **S1** filters Protocol=vless, sorts by latency.
 2. User pins two favorites (☆) → they float to the top and survive re-sorts.
-3. User blacklists a flaky row (⊘) → row leaves the working view instantly; toast "Blacklisted".
-4. User opens Status filter → "Blacklisted" to review; unchecking blacklist there restores a proxy to testing rotation.
+3. User selects a few rows via the checkboxes → bulk bar appears → clicks **Speed test** (or **Test latency**) → those rows show `↻ testing…`, then refresh live with fresh latency/speed (dead ones drop out); selection clears.
+4. User blacklists a flaky row (⊘) → row leaves the working view instantly; toast "Blacklisted".
+5. User opens Status filter → "Blacklisted" to review; unchecking blacklist there restores a proxy to testing rotation.
 
 ### F5 — Session expiry recovery
 
@@ -213,11 +219,11 @@ Centered modal: "Backfill history" title, one numeric field **Minutes of history
 
 ## 5. Density & hierarchy notes
 
-**S1 Proxies** — everything about the *working set* is zero-click: sub URL copy, live status, the table itself. One click away: filters, sort, row actions (hover-revealed to keep rows dense), Export menu. Deliberately buried: dead/untested/blacklisted proxies (behind the Status filter — the default view is the answer to "what works right now"), column show/hide (Columns ▾), full URI text (hover/QR/copy only — never a visible column, it's noise).
+**S1 Proxies** — everything about the *working set* is zero-click: sub URL copy, live status, the table itself. One click away: filters, sort, row actions (hover-revealed to keep rows dense), Export menu, row selection + bulk test bar (bar hidden at 0 selected, same pattern as S2). Deliberately buried: dead/untested/blacklisted proxies (behind the Status filter — the default view is the answer to "what works right now"), column show/hide (Columns ▾), full URI text (hover/QR/copy only — never a visible column, it's noise).
 
 **S2 Channels** — enable/disable and Scan now are zero-click; the bulk action bar is zero-click when visible (hidden when 0 rows selected). One click away: Backfill (modal — it needs a parameter), Refresh dialogs. Deliberately buried: nothing hidden; this screen is small. Disabled dialogs are shown (not hidden) so enabling is one click, but the "enabled only" toggle lets power users collapse long dialog lists.
 
-**S3 Settings** — deliberately one flat form; no tabs, no advanced-mode disclosure — there are only ~6 knobs and hiding any of them costs more than it saves. Everything one click from sidebar.
+**S3 Settings** — deliberately one flat form; no tabs, no advanced-mode disclosure — there are only ~7 knobs and hiding any of them costs more than it saves. Everything one click from sidebar.
 
 **S4 Login** — one field per step, nothing else on screen. Error text inline, never a toast (user must correct the field).
 

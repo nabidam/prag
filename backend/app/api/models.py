@@ -236,7 +236,7 @@ class ProxyTestRequest(BaseModel):
 
 
 class SettingsResponse(BaseModel):
-    """`GET`/`PUT /api/settings` response shape (ARCH §4: "the 6 knobs")."""
+    """`GET`/`PUT /api/settings` response shape (ARCH §4: the settings knobs)."""
 
     scan_interval_min: int
     test_workers: int

@@ -448,19 +448,43 @@ filter.
 **Completion artifact:** the human's walkthrough result recorded here (pass +
 notes; screenshots to `specs/003-manual-proxy-test/screenshots/` optional).
 
+**Status:** PASS (human walkthrough, running Docker app). Selection + bulk bar,
+live WS refresh, dead-flip + drop, queue-behind-scan, and filter-scoped
+select-all all confirmed. Two bugs found + fixed at the gate (see below); after
+the fixes, speed values populate on tested rows (low/zero only for genuinely
+weak proxies with no throughput) and the transient `testing…` badge shows
+in-flight.
+
+**Gate fixes (folded in before sign-off):**
+- `speed_url` default was `0 kbps` for all: stage-c downloaded the empty-body
+  latency `probe_url` (204 No Content). Added a dedicated `speed_url` setting
+  (default Cloudflare `__down?bytes=10000000`), commit `df5945c`.
+- Speed test then returned `None` (10 MB fixed download timed out on slow
+  proxies) → reworked to time-boxed streaming; both test clients set
+  `trust_env=False` so test traffic never egresses through an ambient
+  `HTTP(S)_PROXY`/`ALL_PROXY` (e.g. `TELEGRAM_PROXY`); added the transient
+  per-row `proxy_testing` badge. Commit `50d8064`.
+
 **Estimated difficulty:** gate (no code)
 
 ---
 
-## Doc sync (after Task 6 passes + merge, non-optional per brana-7-change)
+## Doc sync — DONE (post-gate, non-optional per brana-7-change)
 
-Haiku-tier, mechanical — apply the gate's confirmed targets:
-- ARCHITECTURE.md §4 Proxies/pool table — add `POST /api/proxies/test` row.
+Applied the gate's confirmed targets plus the two gate-fix additions
+(`speed_url` setting, `proxy_testing` WS event, testing badge):
+- ARCHITECTURE.md §4 Proxies/pool table — added `POST /api/proxies/test` row. ✅
+- ARCHITECTURE.md §4 WS table — added `proxy_testing` frame. ✅
+- ARCHITECTURE.md §4 Settings + §3 seed defaults + §8 runtime list — added
+  `speed_url`. ✅
 - ARCHITECTURE.md §2 — scheduler row gains manual-test orchestration;
-  `pages/Proxies.tsx` row gains "row selection + bulk test bar".
-- ARCHITECTURE.md §5 — S1 hierarchy: add selection checkboxes + bulk test bar
-  line under `ProxyTable`.
-- UX.md §3 S1 proxy-table bullet + wireframe — selection column + bulk test bar.
+  `pages/Proxies.tsx` row gains "row selection + bulk test bar". ✅
+- ARCHITECTURE.md §5 — S1 hierarchy: selection column + `BulkTestBar` +
+  `proxy_testing` badge under `ProxyTable`. ✅
+- UX.md §3 S1 proxy-table bullet + wireframe — selection column + bulk test bar
+  + testing badge. ✅
+- UX.md §3 S3 wireframe + inventory + §5 density note — `Speed-test URL` field
+  (~7 knobs). ✅
 - UX.md §1 S1 inventory row + §5 S1 density note — bulk bar visibility rule
-  (hidden at 0 selected).
-- UX.md §4 F4 — add the manual-test step.
+  (hidden at 0 selected). ✅
+- UX.md §4 F4 — added the manual-test step. ✅

@@ -48,7 +48,7 @@ All backend modules live under `backend/app/`. Each owns a clear slice; cross-mo
 | `parser/extract.py` | Pure functions: text/base64 → list of raw config URIs → normalized `ParsedConfig`. Dedup identity computation. | Network; DB; subprocess. |
 | `testing/engine.py` | Bounded worker pool; per-config: spawn xray-core, stage-a latency (records the resolved server IP for geo — no separate DNS for lookup, NFR-9), stage-b HTTP probe, optional stage-c speed; timeout+kill; returns `TestResult`. | Decide *what* to test (scheduler does); persist. |
 | `testing/xray.py` | Render an xray-core JSON config for a `ParsedConfig` bound to a free local port; spawn/kill subprocess; allocate/free ports. | Business logic. |
-| `scheduler/loop.py` | Own the single-scan lock; periodic scan (interval from settings) = per enabled channel read history since `channels.last_scanned` (catch-up), then revalidate working set; drive live-forward → parse → test → pool; enforce no-overlap. | HTTP; direct Telethon calls (goes via telegram svc). |
+| `scheduler/loop.py` | Own the single-scan lock; periodic scan (interval from settings) = per enabled channel read history since `channels.last_scanned` (catch-up), then revalidate working set; drive live-forward → parse → test → pool; enforce no-overlap. Also the manual-test path (`POST /api/proxies/test`): reparse→test→persist a user-selected proxy-id set, queued on the same lock. | HTTP; direct Telethon calls (goes via telegram svc). |
 | `pool/repo.py` | The DB access layer (proxies, channels, settings, sources). All SQL lives here. Dedup upsert. Working-set queries, blacklist/pin mutations. | Business decisions beyond persistence. |
 | `geo/lookup.py` | `ip → country_code` via GeoLite2 mmdb, cached (flag glyph derived in frontend `lib/format.ts`). | Network. |
 | `api/routes.py` | FastAPI REST endpoints + `/sub`. Thin: validate, call services, shape responses. | Business logic. |
@@ -62,7 +62,7 @@ Frontend modules under `frontend/src/`:
 
 | Module | Responsibility | Screen |
 |--------|----------------|--------|
-| `pages/Proxies.tsx` | Table, subscription bar, filters, row actions. | S1 |
+| `pages/Proxies.tsx` | Table, subscription bar, filters, row actions; row selection + inline bulk test bar (Test latency / Speed test). | S1 |
 | `pages/Channels.tsx` | Channel table, Scan/Backfill/Refresh actions, row selection state, bulk enable/disable. | S2 |
 | `pages/Settings.tsx` | Settings form. | S3 |
 | `pages/Login.tsx` | 3-step Telegram wizard. | S4 |
@@ -128,6 +128,7 @@ CREATE TABLE IF NOT EXISTS settings (
 -- Seeded defaults at startup if absent:
 -- scan_interval_min=15, test_workers=20, connect_timeout_s=5,
 -- probe_timeout_s=10, probe_url='https://www.gstatic.com/generate_204',
+-- speed_url='https://speed.cloudflare.com/__down?bytes=10000000',
 -- speedtest_top_n=10, live_forward_started_at=<unix>
 ```
 
@@ -182,6 +183,9 @@ Serves FR-4, FR-18, FR-20, ECg-5/6, AC-K3, AC-V7. `202 queued` is returned when 
 |--------|------|--------------|-----|--------|
 | GET | `/api/proxies` | `?status=working&protocol=&country=&search=&sort=latency_ms&dir=asc` (all optional; default `status=working`) | `200 [{id,protocol,address,port,remark,transport,security,status,latency_ms,speed_kbps,country_code,pinned,first_channel_title,last_tested,raw_uri}]` | — |
 | PATCH | `/api/proxies/{id}` | `{pinned?: bool, status?: "blacklisted"\|"untested"}` | `200 {id, pinned, status}` | `400 invalid_status`; `404 not_found` |
+| POST | `/api/proxies/test` | `{proxy_ids: int[], mode: "latency"\|"speed"}` | `202 {status: "started"\|"queued"}` | `400 invalid_mode`; `404 not_found` |
+
+`POST /api/proxies/test` (F4 manual test): reparse→test→persist the selected proxy ids (any status), scheduled on the single-scan lock behind a running scan (`queued`), results streamed back over the existing WS events (`proxy_upsert`/`proxy_remove`, plus the transient `proxy_testing` badge). All-or-nothing: any id not found → `404`, whole batch rejected before scheduling. `mode:"speed"` forces stage-c on the whole selected set (bypasses the `speedtest_top_n` gate).
 
 Serves FR-25/26/27/28, AC-K4/K5/K7, AC-V2/3/4, ECg-2/3/7. Blacklist = `PATCH status:"blacklisted"` — the row leaves the working view immediately, a toast confirms; no undo (blacklisted proxies are reviewed in the Blacklisted filter view). Un-blacklisting there (F4 step 4) = `PATCH status:"untested"` → back into testing rotation. Only `blacklisted|untested` are accepted, else `400 invalid_status`. Pin = `PATCH pinned`. `raw_uri` is included so the frontend builds QR (M1) and copy (F2) without a round-trip. Reopen-after-close (AC-K7, ECg-7) is served by this GET reading persisted rows.
 
@@ -198,7 +202,7 @@ Serves FR-21/22, AC-K6. `/sub` is the URL pasted into v2rayNG; `/api/export` bac
 
 | Method | Path | Body / Query | 2xx | Errors |
 |--------|------|--------------|-----|--------|
-| GET | `/api/settings` | — | `200 {scan_interval_min, test_workers, connect_timeout_s, probe_timeout_s, probe_url, speedtest_top_n}` | — |
+| GET | `/api/settings` | — | `200 {scan_interval_min, test_workers, connect_timeout_s, probe_timeout_s, probe_url, speed_url, speedtest_top_n}` | — |
 | PUT | `/api/settings` | full settings object | `200 {...saved}` | `400 validation {field, message}` |
 
 Serves FR-31, VR-3..VR-9, AC-V6, EC-9. Applied from next cycle (FR-31).
@@ -212,6 +216,7 @@ Serves FR-31, VR-3..VR-9, AC-V6, EC-9. Applied from next cycle (FR-31).
 | `status` | `{state:"idle"\|"scanning"\|"testing"\|"revalidating"\|"backfilling", channel?, tested, total, next_scan_at}` | Status strip text + countdown (FR-29, AC-V5) |
 | `proxy_upsert` | one proxy row (same shape as GET item) | Row appears/updates live in S1 table (FR-25, AC-K3) |
 | `proxy_remove` | `{id}` | Row drops from working view (revalidation dropped it, FR-19) |
+| `proxy_testing` | `{ids: int[], testing: bool, mode?: "latency"\|"speed"}` | Transient "testing…" badge on the selected S1 rows during a manual test (F4); not persisted — cleared on completion, crash, or reconnect |
 | `session_expired` | `{}` | Banner on S1–S3 (EC-5, F5) |
 | `flood_wait` | `{retry_after}` | S2 banner countdown (EC-4, FR-6) |
 
@@ -232,7 +237,8 @@ App (router; guards on /api/auth/status)
       ├─ Proxies (S1)
       │   ├─ SubscriptionBar  (GET /sub, /api/export)
       │   ├─ Toolbar          (search/filter/sort → GET /api/proxies params)
-      │   ├─ ProxyTable       (virtualized; proxy_upsert/proxy_remove via WS)
+      │   ├─ BulkTestBar       (inline; shown when ≥1 row selected → Test latency / Speed test → POST /api/proxies/test)
+      │   ├─ ProxyTable       (virtualized; selection column; proxy_upsert/proxy_remove/proxy_testing badge via WS)
       │   │   └─ RowActions   → Copy, QRModal (M1), Pin (PATCH), Blacklist (PATCH + toast)
       │   └─ EmptyStates      (ECg-2 / ECg-3)
       ├─ Channels (S2)
@@ -281,7 +287,7 @@ Acyclic. `scheduler` is the orchestrator; `api` and `ws` are edges; `parser` and
 Two tiers:
 
 1. **Environment / deploy-time** (`config.py`, from env, set in `docker-compose.yml`): `TELEGRAM_API_ID`, `TELEGRAM_API_HASH` (required, from my.telegram.org), `SESSION_PATH` (default `/secrets/session.session`), `DB_PATH` (default `/data/app.db`), `XRAY_BIN` (default bundled path), `GEOLITE_DB` (default bundled path), `BIND_HOST` (default `127.0.0.1`; set a LAN IP/`0.0.0.0` on a trusted network so phone clients can reach `/sub` — NFR-3), `PORT` (default 8000), `TELEGRAM_PROXY` (optional; routes the Telethon MTProto connection through a proxy when the host can't reach Telegram directly — URL form `socks5://[user:pass@]host:port`, also `socks4://`/`http://`; empty/unset = direct; `rdns` forced on so DNS resolves through the proxy; parsed in `telegram/client.py`, needs the `python-socks[asyncio]` dep; proxy creds never logged — only host:port at INFO — NFR-2). Secrets (`API_HASH`, session) never logged, never returned by any endpoint (NFR-2).
-2. **Runtime / user-tunable** (`settings` table, S3, FR-31): scan_interval_min, test_workers, connect_timeout_s, probe_timeout_s, probe_url, speedtest_top_n. Read fresh at the start of each scheduler cycle so a saved change applies next cycle (AC-V6). Defaults seeded on first startup (§3).
+2. **Runtime / user-tunable** (`settings` table, S3, FR-31): scan_interval_min, test_workers, connect_timeout_s, probe_timeout_s, probe_url (latency probe — empty-body 204 endpoint), speed_url (stage-c download target — a real sized payload, distinct from probe_url), speedtest_top_n. Read fresh at the start of each scheduler cycle so a saved change applies next cycle (AC-V6). Defaults seeded on first startup (§3).
 
 **Local dev:** copy `.env.example` → `.env` (repo root, git-ignored) and fill in `TELEGRAM_API_ID`/`TELEGRAM_API_HASH` from my.telegram.org. `config.py` autoloads the repo-root `.env` at import time (anchored to the file path, cwd-independent; a real exported env var overrides the file). In Docker the same keys are injected by compose and no `.env` exists in the image.
 
@@ -316,4 +322,4 @@ Docker Compose bundles: backend image (Python + xray-core binary + GeoLite2-Coun
 | Close app; scheduler keeps working | `scheduler/loop.py` periodic scan + revalidation (FR-19), no client needed |
 | Reopen later; pool persisted & fresher | `GET /api/proxies` reads persisted rows; drops served earlier via WS `proxy_remove` while open |
 
-Every kernel step has a named serving call. Secondary flows: F2 (QR/copy) → `GET /api/proxies` supplies `raw_uri`; F3 (backfill) → `POST /api/channels/refresh` + `POST /api/backfill`; F4 (curate) → `PATCH /api/proxies/{id}`; F5 (session recovery) → WS `session_expired` + auth endpoints.
+Every kernel step has a named serving call. Secondary flows: F2 (QR/copy) → `GET /api/proxies` supplies `raw_uri`; F3 (backfill) → `POST /api/channels/refresh` + `POST /api/backfill`; F4 (curate) → `PATCH /api/proxies/{id}`, manual test → `POST /api/proxies/test`; F5 (session recovery) → WS `session_expired` + auth endpoints.
