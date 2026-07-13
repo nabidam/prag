@@ -236,10 +236,20 @@ function ProxyRow(props: RowProps) {
           proxy.pinned ? "border-l-[length:var(--marker-pin)] border-l-accent" : ""
         }`}
       >
-        <span className="inline-flex items-center gap-1.5">
-          <span aria-hidden="true" className={`inline-block h-2 w-2 shrink-0 rounded-full ${statusDotClass(proxy.status)}`} />
-          <span className="text-caption text-muted-foreground">{statusLabel(proxy.status)}</span>
-        </span>
+        {proxy.testing ? (
+          <span className="inline-flex items-center gap-1.5" role="status" aria-label="Testing">
+            <span
+              aria-hidden="true"
+              className="inline-block h-2 w-2 shrink-0 rounded-full border-2 border-accent border-t-transparent motion-safe:animate-spin"
+            />
+            <span className="text-caption text-muted-foreground">testing…</span>
+          </span>
+        ) : (
+          <span className="inline-flex items-center gap-1.5">
+            <span aria-hidden="true" className={`inline-block h-2 w-2 shrink-0 rounded-full ${statusDotClass(proxy.status)}`} />
+            <span className="text-caption text-muted-foreground">{statusLabel(proxy.status)}</span>
+          </span>
+        )}
       </td>
       {props.visibleColumns.has("country") && (
         <td className="px-2 py-1 text-body text-foreground" title={proxy.country_code ?? "Unknown country"}>

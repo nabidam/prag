@@ -247,6 +247,35 @@ async def test_run_manual_test_flips_untested_proxy_to_dead_and_publishes_remove
     assert remove_events[0]["payload"] == {"id": seeded.id}
 
 
+# --- transient proxy_testing badge frames --------------------------------
+
+
+async def test_run_manual_test_emits_transient_proxy_testing_on_then_off(
+    db_conn: sqlite3.Connection, vmess_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _seed_channel(db_conn, 1001, "Channel A")
+    seeded = _seed_working_proxy(db_conn, raw_uri=vmess_uri, first_channel=1001)
+    cfg = extract_configs(vmess_uri)[0]
+    _fake_test_configs_by_identity(monkeypatch, working={cfg.identity})
+
+    telegram = FakeTelegramService()
+    events = EventHub()
+    async with events.subscribe() as queue:
+        scheduler = _scheduler(telegram, db_conn, events)
+        await scheduler.run_manual_test([seeded.id], "latency")
+
+        published: list[dict[str, object]] = []
+        while not queue.empty():
+            published.append(queue.get_nowait())
+
+    testing = [e for e in published if e["type"] == "proxy_testing"]
+    # Exactly one "on" then one "off", both carrying the resolved id set.
+    assert [e["payload"]["testing"] for e in testing] == [True, False]  # type: ignore[index]
+    assert testing[0]["payload"]["ids"] == [seeded.id]  # type: ignore[index]
+    assert testing[0]["payload"]["mode"] == "latency"  # type: ignore[index]
+    assert testing[-1]["payload"]["ids"] == [seeded.id]  # type: ignore[index]
+
+
 # --- AC 3: mode="speed" forced even with speedtest_top_n=0 ----------------
 
 

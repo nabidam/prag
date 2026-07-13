@@ -317,13 +317,15 @@ def _build_fake_measure_speed(
     kbps: int = 1000,
     raise_error: Exception | None = None,
     hang: bool = False,
-) -> Callable[[int, str, float], Awaitable[int]]:
+) -> Callable[..., Awaitable[int]]:
     """A fake `_measure_speed_via_socks` — mirrors `_build_fake_probe`'s
     shape but for stage-c: returns a fixed kbps, raises a given exception,
     or hangs (for the timeout test).
     """
 
-    async def fake_measure(port: int, probe_url: str, timeout_s: float) -> int:
+    async def fake_measure(
+        port: int, speed_url: str, *, connect_timeout_s: float, read_budget_s: float
+    ) -> int:
         if hang:
             await asyncio.Event().wait()  # never set: hangs until cancelled/timed out
         if raise_error is not None:
@@ -427,7 +429,9 @@ async def test_speed_test_bounded_concurrency_never_exceeds_test_workers(
     in_flight = [0]
     max_in_flight = [0]
 
-    async def fake_measure(port: int, probe_url: str, timeout_s: float) -> int:
+    async def fake_measure(
+        port: int, speed_url: str, *, connect_timeout_s: float, read_budget_s: float
+    ) -> int:
         in_flight[0] += 1
         max_in_flight[0] = max(max_in_flight[0], in_flight[0])
         try:
@@ -456,17 +460,26 @@ async def test_speed_test_bounded_concurrency_never_exceeds_test_workers(
     assert in_flight[0] == 0
 
 
-def _build_fake_httpx_client(body: bytes) -> type:
-    """A stand-in for `httpx.AsyncClient` whose `.get` returns a response
-    with a fixed `content` body — lets us drive `_measure_speed_via_socks`'s
-    kbps math without a real socks proxy or network.
+def _build_fake_httpx_client(chunks: list[bytes]) -> type:
+    """A stand-in for `httpx.AsyncClient` whose `.stream(...)` yields a
+    response streaming `chunks` — lets us drive `_measure_speed_via_socks`'s
+    time-boxed kbps math without a real socks proxy or network.
     """
 
     class _Resp:
-        content = body
-
         def raise_for_status(self) -> None:
             return None
+
+        async def aiter_bytes(self) -> AsyncIterator[bytes]:
+            for chunk in chunks:
+                yield chunk
+
+    class _Stream:
+        async def __aenter__(self) -> _Resp:
+            return _Resp()
+
+        async def __aexit__(self, *args: object) -> bool:
+            return False
 
     class _FakeClient:
         def __init__(self, *args: object, **kwargs: object) -> None:
@@ -478,8 +491,8 @@ def _build_fake_httpx_client(body: bytes) -> type:
         async def __aexit__(self, *args: object) -> bool:
             return False
 
-        async def get(self, url: str) -> _Resp:
-            return _Resp()
+        def stream(self, method: str, url: str) -> _Stream:
+            return _Stream()
 
     return _FakeClient
 
@@ -490,13 +503,17 @@ async def test_measure_speed_is_zero_for_empty_body_and_positive_for_a_real_payl
     # Regression: the speed test used to download the latency `probe_url`
     # (https://www.gstatic.com/generate_204 — 204 No Content, empty body),
     # so every working proxy measured 0 kbps. kbps must be driven by the
-    # downloaded body size: an empty body → 0, a real payload → > 0.
-    monkeypatch.setattr(engine.httpx, "AsyncClient", _build_fake_httpx_client(b""))
-    empty = await engine._measure_speed_via_socks(1080, "http://speed.invalid/empty", 5.0)
+    # streamed body size: an empty body → 0, a real payload → > 0.
+    monkeypatch.setattr(engine.httpx, "AsyncClient", _build_fake_httpx_client([]))
+    empty = await engine._measure_speed_via_socks(
+        1080, "http://speed.invalid/empty", connect_timeout_s=5.0, read_budget_s=5.0
+    )
     assert empty == 0
 
-    monkeypatch.setattr(engine.httpx, "AsyncClient", _build_fake_httpx_client(b"x" * 1_000_000))
-    sized = await engine._measure_speed_via_socks(1080, "http://speed.invalid/10mb", 5.0)
+    monkeypatch.setattr(engine.httpx, "AsyncClient", _build_fake_httpx_client([b"x" * 1_000_000]))
+    sized = await engine._measure_speed_via_socks(
+        1080, "http://speed.invalid/10mb", connect_timeout_s=5.0, read_budget_s=5.0
+    )
     assert sized > 0
 
 

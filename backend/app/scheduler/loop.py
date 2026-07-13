@@ -1114,8 +1114,16 @@ class Scheduler:
         self._tested = 0
         self._total = 0
         self._publish_status()
+        # Transient per-row "testing" badge: mark the resolved rows testing
+        # while this batch runs, cleared in `finally` (never persisted — a
+        # crash can't leave a row stuck "testing"; S1 just drops the badge
+        # on the next status frame / reconnect).
+        testing_ids: list[int] = []
         try:
             rows = await db.to_thread(repo.list_proxies_by_ids, self._conn, list(proxy_ids))
+            testing_ids = [row.id for row in rows]
+            if testing_ids:
+                self._publish("proxy_testing", {"ids": testing_ids, "testing": True, "mode": mode})
 
             configs_by_identity: dict[str, ParsedConfig] = {}
             rows_by_identity: dict[str, repo.ProxyRow] = {}
@@ -1250,6 +1258,8 @@ class Scheduler:
                 dropped,
             )
         finally:
+            if testing_ids:
+                self._publish("proxy_testing", {"ids": testing_ids, "testing": False})
             self._state = "idle"
             self._channel = None
             self._tested = 0

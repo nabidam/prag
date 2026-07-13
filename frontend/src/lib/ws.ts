@@ -108,6 +108,25 @@ function applyProxyRemoveFrame(queryClient: QueryClient, payload: unknown): void
   queryClient.setQueryData<Proxy[]>(PROXIES_KEY, (rows) => rows?.filter((row) => row.id !== id));
 }
 
+/** `proxy_testing` frame (manual test, 003): `{ids, testing, mode?}` — a
+ * transient per-row badge, NOT a persisted status. Sets `testing` on the
+ * matching rows while a manual test runs and clears it when the batch
+ * finishes. Nothing persists it server-side, so a reconnect's refetch (see
+ * `onopen`) naturally drops the badge — no stale "testing" survives. */
+interface ProxyTestingPayload {
+  ids: number[];
+  testing: boolean;
+  mode?: "latency" | "speed";
+}
+
+function applyProxyTestingFrame(queryClient: QueryClient, payload: unknown): void {
+  const { ids, testing } = payload as ProxyTestingPayload;
+  const idSet = new Set(ids);
+  queryClient.setQueryData<Proxy[]>(PROXIES_KEY, (rows) =>
+    rows?.map((row) => (idSet.has(row.id) ? { ...row, testing } : row)),
+  );
+}
+
 /** Dispatches one decoded frame into the query cache. Best-effort: an
  * unrecognized/malformed frame is ignored, never thrown (CONVENTIONS.md /
  * ARCH §7 "never throws in a component" extends to this dispatcher, which
@@ -134,6 +153,9 @@ function applyFrame(queryClient: QueryClient, frame: WsFrame): void {
       return;
     case "proxy_remove":
       applyProxyRemoveFrame(queryClient, frame.payload);
+      return;
+    case "proxy_testing":
+      applyProxyTestingFrame(queryClient, frame.payload);
       return;
     case "flood_wait":
       applyFloodWaitFrame(queryClient, frame.payload);

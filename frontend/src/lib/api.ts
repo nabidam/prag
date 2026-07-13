@@ -319,6 +319,11 @@ export interface Proxy {
   first_channel_title: string | null;
   last_tested: number | null;
   raw_uri: string;
+  /** Transient client-only flag: true while a manual test (003) is running
+   * for this row, driven by the `proxy_testing` WS frame (lib/ws.ts). Never
+   * sent by the REST API — absent on a fresh fetch, so it clears on
+   * reconnect. */
+  testing?: boolean;
 }
 
 /** `GET /api/scan/status` response — mirrors `ScanStatusResponse`. */
