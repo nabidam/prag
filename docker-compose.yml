@@ -2,8 +2,6 @@ services:
   app:
     build:
       context: .
-      args:
-        MAXMIND_LICENSE_KEY: ${MAXMIND_LICENSE_KEY:-}
     image: prag:latest
     restart: unless-stopped
     env_file:

@@ -27,27 +27,24 @@ RUN apt-get update \
  && install -m 0755 /tmp/xray/xray /xray-core
 
 # ---- GeoLite2-Country.mmdb --------------------------------------------------
-# MaxMind's EULA forbids redistributing the raw db, so it's fetched at build
-# time from a free MaxMind account's license key (same pattern as
-# TELEGRAM_API_ID/HASH in .env.example — a credential only the operator can
-# supply) rather than committed to git. Without a key, an empty placeholder
-# ships instead: geo/lookup.py already treats an unopenable mmdb as a
-# geo-miss (neutral flag, ARCHITECTURE.md §7 EC-10) rather than raising, so
-# the app still runs — only real country flags are deferred until a key is
-# supplied and the image rebuilt.
+# Fetched at build time from DB-IP's free "Lite" tier (CC-BY, no signup, no
+# license key) instead of MaxMind — same mmdb format, same geoip2.Reader API
+# (see geo/lookup.py), so no code change needed, just a different download
+# source. Filename kept as GeoLite2-Country.mmdb for path/config compat.
+# Falls back to an empty placeholder on fetch failure: geo/lookup.py already
+# treats an unopenable mmdb as a geo-miss (neutral flag, ARCHITECTURE.md §7
+# EC-10) rather than raising, so the app still runs either way.
 FROM debian:bookworm-slim AS geolite
-ARG MAXMIND_LICENSE_KEY=
+ARG DBIP_EDITION=dbip-country-lite
 RUN apt-get update \
- && apt-get install -y --no-install-recommends ca-certificates curl tar \
+ && apt-get install -y --no-install-recommends ca-certificates curl gzip \
  && rm -rf /var/lib/apt/lists/* \
- && if [ -n "$MAXMIND_LICENSE_KEY" ]; then \
-      curl -fsSL -o /tmp/geolite.tar.gz \
-        "https://download.maxmind.com/app/geoip_download?edition_id=GeoLite2-Country&license_key=${MAXMIND_LICENSE_KEY}&suffix=tar.gz" \
-      && mkdir /tmp/geolite \
-      && tar -xzf /tmp/geolite.tar.gz -C /tmp/geolite --strip-components=1 \
-      && cp /tmp/geolite/GeoLite2-Country.mmdb /GeoLite2-Country.mmdb; \
+ && month="$(date +%Y-%m)" \
+ && if curl -fsSL -o /tmp/geolite.mmdb.gz \
+      "https://download.db-ip.com/free/${DBIP_EDITION}-${month}.mmdb.gz"; then \
+      gunzip -c /tmp/geolite.mmdb.gz > /GeoLite2-Country.mmdb; \
     else \
-      echo "MAXMIND_LICENSE_KEY not set at build time -- shipping without the real GeoLite2 db (geo lookups degrade to neutral flag, ARCHITECTURE.md section 7 EC-10)"; \
+      echo "DB-IP Lite fetch failed at build time -- shipping without the real geo db (geo lookups degrade to neutral flag, ARCHITECTURE.md section 7 EC-10)"; \
       : > /GeoLite2-Country.mmdb; \
     fi
 

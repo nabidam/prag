@@ -3,7 +3,7 @@
 Aggregates proxy configs posted in your Telegram channels, tests them, and
 serves the working ones as a subscription URL for your proxy client. One
 Docker service: FastAPI backend + built React frontend, SQLite storage,
-xray-core for testing, GeoLite2 for country flags.
+xray-core for testing, an offline DB-IP Lite geo db for country flags.
 
 ## Run it
 
@@ -17,7 +17,7 @@ xray-core for testing, GeoLite2 for country flags.
    Edit `.env` and fill in `TELEGRAM_API_ID` / `TELEGRAM_API_HASH`.
    Everything else has a working default — see the comments in
    `.env.example` (LAN access, session/db paths, an optional Telegram
-   connection proxy, an optional MaxMind key for real country flags).
+   connection proxy).
 3. **Run.**
    ```
    docker compose up --build
@@ -34,15 +34,6 @@ every interface) before `docker compose up`, then point your proxy client
 (e.g. v2rayNG) at `http://<that-ip>:8000/sub`. Only do this on a network
 you trust — there's no auth or TLS on `/sub` (NFR-3, NFR-8).
 
-## Real country flags (optional)
-
-Without a `MAXMIND_LICENSE_KEY` the app runs fine but every row shows the
-neutral geo-miss flag. To get real flags: create a free MaxMind account,
-copy your license key into `.env`'s `MAXMIND_LICENSE_KEY`, then rebuild:
-```
-docker compose up --build
-```
-
 ## Local dev (without Docker)
 
 Backend:
@@ -55,8 +46,9 @@ Frontend:
 cd frontend && npm install && npm run dev
 ```
 `config.py` autoloads the repo-root `.env`; a locally installed `xray`
-binary and a manually downloaded `GeoLite2-Country.mmdb` under `assets/`
-are picked up via `XRAY_BIN` / `GEOLITE_DB` in `.env.example`.
+binary and a manually downloaded geo mmdb (free, no signup:
+https://db-ip.com/db/download/ip-to-country-lite) under `assets/` are
+picked up via `XRAY_BIN` / `GEOLITE_DB` in `.env.example`.
 
 ## What's git-ignored
 

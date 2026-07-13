@@ -9,3 +9,6 @@ __pycache__/
 node_modules/
 dist/
 *.tsbuildinfo
+backend/assets/
+assets/xray-core
+assets/*.mmdb
