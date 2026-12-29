@@ -1,9 +1,16 @@
-# prag — Proxy Pool Dashboard
+# prag — self-hosted proxy pool dashboard
+
+[![CI](https://github.com/nabidam/prag/actions/workflows/ci.yml/badge.svg)](https://github.com/nabidam/prag/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
 Aggregates proxy configs posted in your Telegram channels, tests them, and
 serves the working ones as a subscription URL for your proxy client. One
 Docker service: FastAPI backend + built React frontend, SQLite storage,
 xray-core for testing, an offline DB-IP Lite geo db for country flags.
+
+> This project runs your own Telegram session and may expose an unauthenticated
+> subscription endpoint. Keep its data directory and session private, and only
+> expose it on a network you trust.
 
 ## Run it
 
@@ -55,3 +62,22 @@ picked up via `XRAY_BIN` / `GEOLITE_DB` in `.env.example`.
 `secrets/` (Telethon session, chmod 600 host-side), `*.session`, `data/`
 (SQLite db), `.env`, `node_modules/`, `dist/` — see `.gitignore`. Never
 commit these.
+
+## Development and quality checks
+
+```sh
+cd backend && pip install -e ".[dev]" && ruff check . && mypy app && pytest
+cd ../frontend && npm ci && npm run build
+```
+
+See [CONTRIBUTING.md](CONTRIBUTING.md) for pull-request guidance and
+[SECURITY.md](SECURITY.md) for responsible disclosure.
+
+## Releases
+
+Version tags (`v*`) create GitHub Releases automatically after the release
+checks pass. See [RELEASE.md](RELEASE.md) for the maintainer checklist.
+
+## License
+
+MIT — see [LICENSE](LICENSE).

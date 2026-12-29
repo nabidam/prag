@@ -4,6 +4,12 @@ data/
 .env
 secrets/
 __pycache__/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+.DS_Store
 *.egg-info/
 .venv/
 node_modules/

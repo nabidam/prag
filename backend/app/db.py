@@ -13,7 +13,6 @@ import sqlite3
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from typing import TypeVar
 
 from app.pool import repo
 
@@ -33,10 +32,7 @@ _SCHEMA_PATH = Path(__file__).parent / "pool" / "schema.sql"
 # the whole app serialize on the one connection, closing the race.
 _executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="db")
 
-_T = TypeVar("_T")
-
-
-async def to_thread(fn: Callable[..., _T], *args: object, **kwargs: object) -> _T:
+async def to_thread[T](fn: Callable[..., T], *args: object, **kwargs: object) -> T:
     """Drop-in replacement for `asyncio.to_thread` for calls that touch the
     shared connection — runs `fn` on the dedicated single DB thread instead
     of the default thread pool, so no two DB calls ever execute at once.
