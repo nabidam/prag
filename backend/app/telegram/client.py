@@ -92,6 +92,17 @@ _FLOOD_SLEEP_THRESHOLD = 0
 # timeout.
 _CONNECT_TIMEOUT_S = 15.0
 
+# Hard cap on ONE `iter_history` read (one channel, one call). A silent
+# MTProto stall — connection established through the proxy but the server
+# never answers, or the proxy freezing mid-stream — leaves `iter_messages`
+# awaiting forever. That read holds the scheduler's single-scan lock, so
+# every later `POST /api/scan` answers `202 queued` and the UI shows a scan
+# that never ends (observed in production: stuck ~28 min on one channel,
+# `tested=0 total=0`, no DB writes for weeks). Timing out frees the lock,
+# the scheduler's per-channel `except Exception: continue` skips that channel
+# and the cycle continues.
+_HISTORY_TIMEOUT_S = 60.0
+
 # Safety valve on the manual-scan catch-up read (T11): a full user-chosen
 # backfill window is T26 scope, not this — this cap just keeps a
 # pathologically chatty/never-scanned channel from reading unbounded
@@ -145,7 +156,12 @@ def _parse_proxy(url: str | None) -> dict[str, Any] | None:
     return proxy
 
 
-@dataclass(frozen=True)
+# Domain exceptions are deliberately NOT frozen dataclasses: Starlette clears
+# `exc.__traceback__` on an exception it has handled, and a frozen dataclass
+# forbids that attribute write — the handler itself would then raise
+# `FrozenInstanceError` and the request would 500 instead of returning the
+# mapped status (Starlette >=1.x does this reset, so this is not cosmetic).
+@dataclass
 class FloodWait(Exception):
     """Telegram rate-limited us; caller should surface `retry_after` (ARCH §7)."""
 
@@ -155,7 +171,7 @@ class FloodWait(Exception):
         return f"flood wait: retry after {self.retry_after}s"
 
 
-@dataclass(frozen=True)
+@dataclass
 class SessionExpired(Exception):
     """The persisted session is no longer valid (ARCH §7, used from T27)."""
 
@@ -163,7 +179,24 @@ class SessionExpired(Exception):
         return "telegram session expired"
 
 
-@dataclass(frozen=True)
+@dataclass
+class HistoryTimeout(Exception):
+    """One `iter_history` read got no complete answer within
+    `_HISTORY_TIMEOUT_S` (stalled MTProto/proxy) — see that constant.
+
+    Raised after the stalled connection is dropped, so the next read starts
+    from a fresh one. The scheduler already treats any exception from a
+    channel read as "skip this channel this round" (ARCH §7), so this frees
+    the single-scan lock instead of wedging every later scan as `queued`.
+    """
+
+    channel_id: int
+
+    def __str__(self) -> str:
+        return f"telegram history read timed out (channel {self.channel_id})"
+
+
+@dataclass
 class TelegramUnreachable(Exception):
     """The MTProto connection could not be established at all — proxy down,
     Telegram blocked, or no route out (ARCH §7 typed errors: never let a
@@ -176,7 +209,7 @@ class TelegramUnreachable(Exception):
         return "telegram unreachable"
 
 
-@dataclass(frozen=True)
+@dataclass
 class InvalidPhone(Exception):
     """`send_code` was called with a phone number Telegram rejects (EC-1)."""
 
@@ -184,7 +217,7 @@ class InvalidPhone(Exception):
         return "invalid phone number"
 
 
-@dataclass(frozen=True)
+@dataclass
 class InvalidCode(Exception):
     """`verify_code` was called with a wrong code (EC-2)."""
 
@@ -192,7 +225,7 @@ class InvalidCode(Exception):
         return "invalid code"
 
 
-@dataclass(frozen=True)
+@dataclass
 class CodeExpired(Exception):
     """The login code expired before `verify_code` was called."""
 
@@ -200,7 +233,7 @@ class CodeExpired(Exception):
         return "code expired"
 
 
-@dataclass(frozen=True)
+@dataclass
 class WrongPassword(Exception):
     """`verify_password` was called with the wrong 2FA password (EC-3)."""
 
@@ -441,7 +474,10 @@ class TelegramService:
 
         Serialized under the same lock as every other Telethon call (ARCH
         §1/§2 "Telegram serial"). Bounded by `_HISTORY_LIMIT` per call as a
-        safety valve — see its docstring.
+        safety valve — see its docstring. The whole read is additionally
+        bounded in TIME by `_HISTORY_TIMEOUT_S`: a stalled socket raises
+        `HistoryTimeout` (connection dropped) instead of holding the
+        single-scan lock forever.
 
         T27 (ARCH §7, FR-6/EC-4, EC-5): this is the one Telegram call
         exclusively used from the background scheduler (never awaited from
@@ -460,14 +496,23 @@ class TelegramService:
         async with self._lock:
             while True:
                 client = await self._get_client()
-                texts: list[str] = []
                 try:
-                    async for message in client.iter_messages(
-                        channel_id, offset_date=offset_date, reverse=True, limit=_HISTORY_LIMIT
-                    ):
-                        if message.message:
-                            texts.append(message.message)
-                    return texts
+                    return await asyncio.wait_for(
+                        self._read_history(client, channel_id, offset_date),
+                        timeout=_HISTORY_TIMEOUT_S,
+                    )
+                except TimeoutError as exc:
+                    # Stalled read (see `_HISTORY_TIMEOUT_S`): drop the
+                    # connection so the next channel/reconnect starts from a
+                    # fresh socket instead of re-hanging on the dead one.
+                    logger.warning(
+                        "telegram.iter_history_timeout channel=%s after=%ss",
+                        channel_id,
+                        _HISTORY_TIMEOUT_S,
+                    )
+                    with contextlib.suppress(Exception):
+                        await client.disconnect()
+                    raise HistoryTimeout(channel_id=channel_id) from exc
                 except FloodWaitError as exc:
                     self._flood_wait_until = int(time.time()) + exc.seconds
                     self._publish("flood_wait", {"retry_after": exc.seconds})
@@ -484,6 +529,19 @@ class TelegramService:
                         self._publish("session_expired", {})
                         logger.warning("telegram.session_expired channel=%s", channel_id)
                     raise SessionExpired() from exc
+
+    async def _read_history(
+        self, client: TelegramClient, channel_id: int, offset_date: datetime | None
+    ) -> list[str]:
+        """The bounded-history read itself, split out so `iter_history` can
+        wrap ONE attempt in `asyncio.wait_for` (`_HISTORY_TIMEOUT_S`)."""
+        texts: list[str] = []
+        async for message in client.iter_messages(
+            channel_id, offset_date=offset_date, reverse=True, limit=_HISTORY_LIMIT
+        ):
+            if message.message:
+                texts.append(message.message)
+        return texts
 
     def set_new_message_handler(self, callback: NewMessageCallback) -> None:
         """Register the scheduler's live-forward callback (T17, FR-3/18).

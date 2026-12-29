@@ -109,10 +109,20 @@ from app.geo.lookup import country_for_ip
 from app.parser.extract import extract_configs
 from app.parser.models import ParsedConfig
 from app.pool import repo
-from app.telegram.client import TelegramService
+from app.telegram.client import HistoryTimeout, TelegramService
 from app.testing.engine import SpeedResult, TestResult, speed_test_configs, test_configs
 
 logger = logging.getLogger(__name__)
+
+# A stalled Telegram read (`telegram/client.py::_HISTORY_TIMEOUT_S`) is
+# skipped and the cycle moves on — one flaky channel must not cost the whole
+# scan. But a *dead* tunnel makes every read stall, and then grinding through
+# ~500 channels at one timeout each holds the single-scan lock for hours
+# (the UI shows an endless scan; manual scans just report `queued`). After
+# this many CONSECUTIVE read timeouts the channel loop stops: what was read
+# so far is still parsed/tested/persisted, and untouched channels keep their
+# old `last_scanned` so the next cycle retries them.
+_MAX_CONSECUTIVE_READ_TIMEOUTS = 3
 
 
 def _proxy_row_to_upsert_payload(row: repo.ProxyRow) -> dict[str, Any]:
@@ -463,6 +473,7 @@ class Scheduler:
 
         now = int(time.time())
         per_channel_configs: dict[int, list[ParsedConfig]] = {}
+        consecutive_read_timeouts = 0
         for channel in channels:
             self._channel = channel.id
             # T15: `status` frame entering/advancing through the scanning
@@ -471,6 +482,21 @@ class Scheduler:
             self._publish_status()
             try:
                 messages = await self._telegram.iter_history(channel.id, channel.last_scanned)
+            except HistoryTimeout:
+                # A stalled read already logged its own warning in
+                # `telegram/client.py` (with the channel id); count how many
+                # land back-to-back so a dead tunnel can't grind through the
+                # whole channel list one timeout at a time (see
+                # `_MAX_CONSECUTIVE_READ_TIMEOUTS`).
+                consecutive_read_timeouts += 1
+                if consecutive_read_timeouts >= _MAX_CONSECUTIVE_READ_TIMEOUTS:
+                    logger.error(
+                        "scheduler.scan_read_stalled consecutive=%d scanned_so_far=%d",
+                        consecutive_read_timeouts,
+                        len(per_channel_configs),
+                    )
+                    break
+                continue
             except Exception:
                 # ARCH §7 scheduler resilience: an exception reading one
                 # channel is logged and skipped, the cycle continues — this
@@ -478,6 +504,7 @@ class Scheduler:
                 # the next scan retries from the same `last_scanned`.
                 logger.exception("scheduler.channel_history_failed channel=%s", channel.id)
                 continue
+            consecutive_read_timeouts = 0
             parsed: list[ParsedConfig] = []
             for text in messages:
                 parsed.extend(extract_configs(text))

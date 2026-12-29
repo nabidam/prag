@@ -36,6 +36,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
+import os
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -69,6 +70,16 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     session file or missing TELEGRAM_API_ID/HASH never blocks startup.
     """
     settings = get_settings()
+    # App-level logs (scheduler/telegram/engine) were previously invisible:
+    # uvicorn configures only its own loggers, and with no root handler
+    # `logger.info("scheduler.scan_done ...")` went nowhere. That blind spot
+    # is what made a silently stuck scan (see `_HISTORY_TIMEOUT_S` in
+    # telegram/client.py) undiagnosable from `docker logs`. INFO, one line
+    # per event; a no-op if the host process already configured logging.
+    logging.basicConfig(
+        level=os.environ.get("LOG_LEVEL", "INFO").upper(),
+        format="%(levelname)s:     %(name)s - %(message)s",
+    )
     conn = await asyncio.to_thread(db.open_db, settings.db_path)
     app.state.db = conn
     logger.info("database ready at %s", settings.db_path)

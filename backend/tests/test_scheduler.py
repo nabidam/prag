@@ -30,6 +30,7 @@ import pytest
 from app.pool import repo
 from app.scheduler import loop as scheduler_loop
 from app.scheduler.loop import Scheduler
+from app.telegram.client import HistoryTimeout
 from app.testing.engine import SpeedResult as EngineSpeedResult
 from app.testing.engine import TestResult as EngineTestResult
 
@@ -43,6 +44,7 @@ class FakeTelegramService:
         self.history: dict[int, list[str]] = {}
         self.calls: list[tuple[int, int | None]] = []
         self.fail_for: set[int] = set()
+        self.timeout_for: set[int] = set()
         self._block_event: asyncio.Event | None = None
 
     def block_on(self, event: asyncio.Event) -> None:
@@ -56,6 +58,8 @@ class FakeTelegramService:
         self.calls.append((channel_id, since))
         if self._block_event is not None:
             await self._block_event.wait()
+        if channel_id in self.timeout_for:
+            raise HistoryTimeout(channel_id=channel_id)
         if channel_id in self.fail_for:
             raise RuntimeError("simulated telegram failure")
         return self.history.get(channel_id, [])
@@ -829,3 +833,59 @@ async def test_run_backfill_waits_for_a_running_scan_to_finish_before_running(
     assert len(telegram.calls) == 2
     assert scheduler.is_scanning is False
     assert scheduler.state == "idle"
+
+
+# --- stalled reads must not hold the scan lock for hours --------------------
+
+
+async def test_run_scan_stops_channel_loop_after_consecutive_read_timeouts(
+    db_conn: sqlite3.Connection,
+    db_path: Path,
+    vmess_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Ids sort ascending, so 1001 is read first, then the three stalled ones.
+    _seed_channel(db_conn, 1001, "Healthy")
+    _seed_channel(db_conn, 2002, "Stalled A")
+    _seed_channel(db_conn, 3003, "Stalled B")
+    _seed_channel(db_conn, 4004, "Stalled C")
+    _seed_channel(db_conn, 5005, "Never reached")
+    telegram = FakeTelegramService()
+    telegram.history = {1001: [f"free proxy:\n{vmess_uri}"]}
+    telegram.timeout_for = {2002, 3003, 4004, 5005}
+    _all_working_fake_test_configs(monkeypatch)
+
+    scheduler = Scheduler(telegram, db_conn, xray_bin=Path("/fake/xray"))  # type: ignore[arg-type]
+    result = await scheduler.run_scan()
+
+    # The three consecutive timeouts break the loop: the healthy channel is
+    # still parsed/tested/persisted, the stalled ones and everything after
+    # them are simply left for the next cycle.
+    assert [call[0] for call in telegram.calls] == [1001, 2002, 3003, 4004]
+    assert result.channels_scanned == 1
+    assert result.working == 1
+    assert _proxy_count(db_conn) == 1
+    # Channel 5005 was never read, so its bookkeeping is untouched.
+    assert _last_scanned(db_conn, 5005) is None
+
+
+async def test_run_scan_tolerates_isolated_read_timeouts(
+    db_conn: sqlite3.Connection,
+    db_path: Path,
+    vmess_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _seed_channel(db_conn, 1001, "Stalled")
+    _seed_channel(db_conn, 2002, "Healthy A")
+    _seed_channel(db_conn, 3003, "Healthy B")
+    telegram = FakeTelegramService()
+    telegram.history = {2002: [f"one:\n{vmess_uri}"], 3003: ["nothing here"]}
+    telegram.timeout_for = {1001}
+    _all_working_fake_test_configs(monkeypatch)
+
+    scheduler = Scheduler(telegram, db_conn, xray_bin=Path("/fake/xray"))  # type: ignore[arg-type]
+    result = await scheduler.run_scan()
+
+    # Non-consecutive timeouts never abort: the rest of the batch still runs.
+    assert result.channels_scanned == 2
+    assert _proxy_count(db_conn) == 1

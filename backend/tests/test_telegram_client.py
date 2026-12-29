@@ -17,7 +17,13 @@ from telethon.errors import AuthKeyError, AuthKeyUnregisteredError, FloodWaitErr
 
 import app.telegram.client as client_module
 from app.config import Settings
-from app.telegram.client import FloodWait, SessionExpired, TelegramService, TelegramUnreachable
+from app.telegram.client import (
+    FloodWait,
+    HistoryTimeout,
+    SessionExpired,
+    TelegramService,
+    TelegramUnreachable,
+)
 
 
 def _settings(tmp_path: Path) -> Settings:
@@ -286,3 +292,56 @@ async def test_is_authenticated_returns_false_when_telegram_unreachable(
     # `GET /api/auth/status` has no error case (ARCH §4): an unreachable
     # Telegram reads as "not authenticated" so the guard renders S4.
     assert await service.is_authenticated() is False
+
+
+# --- bounded history read (a stalled scan must not wedge the scan lock) ------
+
+
+class _FakeClientStalledHistory:
+    """A client whose `iter_messages` never yields — the stalled-socket shape.
+
+    Without `_HISTORY_TIMEOUT_S` this held the scheduler's single-scan lock
+    indefinitely, so every later `POST /api/scan` answered `202 queued` and
+    the UI showed a scan that never finished.
+    """
+
+    def __init__(self) -> None:
+        self.disconnected = False
+
+    def is_connected(self) -> bool:
+        return True
+
+    def iter_messages(self, *args: Any, **kwargs: Any) -> Any:
+        class _StalledIter:
+            def __aiter__(self) -> _StalledIter:
+                return self
+
+            async def __anext__(self) -> Any:
+                await asyncio.sleep(3600)
+
+        return _StalledIter()
+
+    async def disconnect(self) -> None:
+        self.disconnected = True
+
+
+async def test_iter_history_times_out_and_drops_the_connection(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    service = TelegramService(_settings(tmp_path))
+    fake = _FakeClientStalledHistory()
+
+    async def _fake_get_client() -> _FakeClientStalledHistory:
+        return fake
+
+    service._get_client = _fake_get_client  # type: ignore[method-assign]
+    monkeypatch.setattr(client_module, "_HISTORY_TIMEOUT_S", 0.05)
+
+    with pytest.raises(HistoryTimeout) as exc_info:
+        await service.iter_history(1234, None)
+
+    assert exc_info.value.channel_id == 1234
+    # The stalled socket is dropped so the next read reconnects fresh.
+    assert fake.disconnected is True
+    # And the single-scan lock is released, not held forever.
+    assert service._lock.locked() is False

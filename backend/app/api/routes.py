@@ -129,7 +129,11 @@ def _error(
     return JSONResponse(status_code=status_code, content={"error": body})
 
 
-@dataclass(frozen=True)
+# Domain exceptions are plain (non-frozen) dataclasses on purpose: Starlette
+# clears `exc.__traceback__` after a handled exception, which a frozen
+# dataclass rejects with `FrozenInstanceError` — the handler would 500
+# instead of returning its mapped status. See `telegram/client.py`'s note.
+@dataclass
 class NoSession(Exception):
     """No authenticated Telegram session (ARCH §4 channels `401 no_session`)."""
 
@@ -137,7 +141,7 @@ class NoSession(Exception):
         return "no telegram session"
 
 
-@dataclass(frozen=True)
+@dataclass
 class ChannelNotFound(Exception):
     """`PATCH /api/channels/{id}` targeted an id with no `channels` row."""
 
@@ -147,7 +151,7 @@ class ChannelNotFound(Exception):
         return f"channel {self.channel_id} not found"
 
 
-@dataclass(frozen=True)
+@dataclass
 class ProxyNotFound(Exception):
     """`PATCH /api/proxies/{id}` targeted an id with no `proxies` row."""
 
