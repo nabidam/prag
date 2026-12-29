@@ -63,6 +63,7 @@ from app.telegram.client import (
     InvalidPhone,
     SessionExpired,
     TelegramService,
+    TelegramUnreachable,
     WrongPassword,
 )
 
@@ -617,6 +618,22 @@ def register_exception_handlers(app: FastAPI) -> None:
     @app.exception_handler(SessionExpired)
     async def _handle_session_expired(request: Request, exc: SessionExpired) -> JSONResponse:
         return _error(401, "session_expired", str(exc))
+
+    @app.exception_handler(TelegramUnreachable)
+    async def _handle_telegram_unreachable(
+        request: Request, exc: TelegramUnreachable
+    ) -> JSONResponse:
+        # ARCH §4/§7: a Telegram connect that can't be established at all
+        # (proxy down, network blocks MTProto) is a typed 503 — never a hung
+        # request or a bare 500. `GET /api/auth/status` deliberately never
+        # reaches this: it degrades to `authenticated:false`
+        # (client.py::is_authenticated) so the App guard can render S4
+        # immediately instead of parking on "Loading…".
+        return _error(
+            503,
+            "telegram_unreachable",
+            "Cannot reach Telegram — check the network/proxy (TELEGRAM_PROXY) and try again.",
+        )
 
     @app.exception_handler(NoSession)
     async def _handle_no_session(request: Request, exc: NoSession) -> JSONResponse:

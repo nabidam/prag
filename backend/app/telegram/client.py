@@ -45,6 +45,7 @@ sleep.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
 import os
 import time
@@ -80,6 +81,16 @@ logger = logging.getLogger(__name__)
 # quietly blocking for up to a minute inside a single await) — set it to 0
 # so every FloodWaitError is always raised to us.
 _FLOOD_SLEEP_THRESHOLD = 0
+
+# Hard cap on one `TelegramClient.connect()` attempt. Telethon's own retry
+# loop (`connection_retries`, default 5) walks 5 attempts with backoff before
+# it gives up — against a dead proxy that measured ~150s of wall time inside a
+# single HTTP request. `_get_client()` bounds the whole thing with
+# `asyncio.wait_for`, so `GET /api/auth/status` and the login steps answer
+# (or fail as `TelegramUnreachable`) in seconds instead of minutes. Kept well
+# above a healthy handshake (a few hundred ms) and below any browser/client
+# timeout.
+_CONNECT_TIMEOUT_S = 15.0
 
 # Safety valve on the manual-scan catch-up read (T11): a full user-chosen
 # backfill window is T26 scope, not this — this cap just keeps a
@@ -150,6 +161,19 @@ class SessionExpired(Exception):
 
     def __str__(self) -> str:
         return "telegram session expired"
+
+
+@dataclass(frozen=True)
+class TelegramUnreachable(Exception):
+    """The MTProto connection could not be established at all — proxy down,
+    Telegram blocked, or no route out (ARCH §7 typed errors: never let a
+    wedged `connect()` become a hung HTTP request).
+
+    Surfaced by `_get_client()` when the bounded connect attempt fails.
+    """
+
+    def __str__(self) -> str:
+        return "telegram unreachable"
 
 
 @dataclass(frozen=True)
@@ -343,7 +367,15 @@ class TelegramService:
         """
         if not self._session_path.exists():
             return False
-        client = await self._get_client()
+        try:
+            client = await self._get_client()
+        except TelegramUnreachable:
+            # GET /api/auth/status (ARCH §4) has no error case: an unreachable
+            # Telegram reads as "not authenticated" so the guard lands on S4
+            # (where the login call itself answers `503 telegram_unreachable`
+            # with a real message) instead of leaving the app on "Loading…".
+            logger.warning("telegram.status_unreachable")
+            return False
         try:
             return bool(await client.is_user_authorized())
         except (AuthKeyError, AuthKeyUnregisteredError):
@@ -545,7 +577,23 @@ class TelegramService:
             # runs the first time).
             self._client.add_event_handler(self._on_new_message, events.NewMessage())
         if not self._client.is_connected():
-            await self._client.connect()
+            try:
+                await asyncio.wait_for(self._client.connect(), timeout=_CONNECT_TIMEOUT_S)
+            except (TimeoutError, OSError, ConnectionError) as exc:
+                # Dead proxy / blocked network: Telethon's own retry loop can
+                # burn minutes here (5 attempts against a timed-out proxy
+                # measured ~150s), which used to hang every caller — most
+                # visibly `GET /api/auth/status`, i.e. the frontend's
+                # "Loading…" screen. Bound it, log the failure type only (the
+                # URL can carry proxy credentials, NFR-2), drop the half-built
+                # client so the next call starts from a clean instance, and
+                # raise the typed error the API layer maps to
+                # `503 telegram_unreachable`.
+                logger.warning("telegram.connect_failed error=%s", type(exc).__name__)
+                with contextlib.suppress(Exception):
+                    await self._client.disconnect()
+                self._client = None
+                raise TelegramUnreachable() from exc
             self._secure_session_file()
         return self._client
 

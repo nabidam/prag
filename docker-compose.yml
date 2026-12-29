@@ -6,23 +6,24 @@ services:
     restart: unless-stopped
     env_file:
       - .env
+    # Host networking on purpose — do NOT switch this back to a bridge with
+    # `ports:` (ARCHITECTURE.md §8). The app has to reach whatever
+    # HTTP/SOCKS proxy the host already runs for Telegram (`TELEGRAM_PROXY`),
+    # and those listeners bind 127.0.0.1 on the host. A bridged container
+    # cannot reach a host loopback listener: `host.docker.internal:10808`
+    # just times out, Telethon then burns ~150 s retrying on every connect,
+    # and `/api/auth/status` leaves the SPA stuck on "Loading…".
+    # With host networking, `socks5://127.0.0.1:<port>` in `.env` works as-is,
+    # and `BIND_HOST`/`PORT` from `.env` are the host's own bind address/port
+    # (no `ports:` mapping exists in this mode).
+    network_mode: host
     environment:
-      # Container-internal values (ARCHITECTURE.md §8) — override whatever
-      # .env sets for non-Docker local dev. BIND_HOST here is the
-      # container's own listen address, which must stay 0.0.0.0 (Docker's
-      # port publishing can't reach a process bound to 127.0.0.1 inside the
-      # container); the *host*-facing BIND_HOST (127.0.0.1 vs a LAN IP,
-      # NFR-3) is applied below in `ports`, not here.
-      BIND_HOST: 0.0.0.0
-      PORT: 8000
+      # Container-internal paths only — listen address/port deliberately stay
+      # in `.env`, because with host networking they ARE the host's.
       DB_PATH: /app/data/app.db
       SESSION_PATH: /app/secrets/session.session
       XRAY_BIN: /app/assets/xray-core
       GEOLITE_DB: /app/assets/GeoLite2-Country.mmdb
-    ports:
-      - "${BIND_HOST:-127.0.0.1}:${PORT:-8000}:8000"
-    extra_hosts:
-      - "host.docker.internal:host-gateway"
     volumes:
       - ./data:/app/data
       - ./secrets:/app/secrets

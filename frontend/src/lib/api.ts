@@ -29,11 +29,35 @@ export class ApiError extends Error {
   }
 }
 
+/** Hard cap on any REST call (see `fetchWithTimeout`). The backend bounds its
+ * own slow paths (e.g. the Telegram connect in `telegram/client.py`) well
+ * under this, so a timeout here means the process is wedged or the network
+ * dropped, not that the request was legitimately slow. */
+const REQUEST_TIMEOUT_MS = 30_000;
+
+/** `fetch` plus a hard timeout. Without one, a request the backend never
+ * finishes (or a TCP connection that never answers) leaves the calling
+ * TanStack Query pending forever — which is exactly how the app used to sit
+ * on App.tsx's "Loading…" screen with nothing in the console. A timeout
+ * surfaces as a normal `ApiError`, so the guard falls back to S4 and mutation
+ * UIs show an inline message instead of hanging. */
+async function fetchWithTimeout(path: string, init?: RequestInit): Promise<Response> {
+  try {
+    return await fetch(path, {
+      ...init,
+      headers: { "Content-Type": "application/json", ...init?.headers },
+      signal: init?.signal ?? AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+    });
+  } catch (err) {
+    if (err instanceof DOMException && (err.name === "TimeoutError" || err.name === "AbortError")) {
+      throw new ApiError(408, "request_timeout", "The server did not answer in time — try again.");
+    }
+    throw err;
+  }
+}
+
 async function apiFetch<T>(path: string, init?: RequestInit): Promise<T> {
-  const res = await fetch(path, {
-    ...init,
-    headers: { "Content-Type": "application/json", ...init?.headers },
-  });
+  const res = await fetchWithTimeout(path, init);
 
   if (!res.ok) {
     let envelope: ApiErrorEnvelope | undefined;
@@ -609,7 +633,7 @@ export function subscriptionUrl(): string {
  * duplicated here rather than generalizing `apiFetch<T>` into a
  * content-type-switching function for a single caller. */
 async function apiFetchText(path: string): Promise<string> {
-  const res = await fetch(path);
+  const res = await fetchWithTimeout(path);
   if (!res.ok) {
     let envelope: ApiErrorEnvelope | undefined;
     try {

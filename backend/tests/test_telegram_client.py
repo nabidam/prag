@@ -7,6 +7,7 @@ Telethon call seam (no network), cheap and deterministic to lock down here.
 
 from __future__ import annotations
 
+import asyncio
 import time
 from pathlib import Path
 from typing import Any
@@ -14,8 +15,9 @@ from typing import Any
 import pytest
 from telethon.errors import AuthKeyError, AuthKeyUnregisteredError, FloodWaitError
 
+import app.telegram.client as client_module
 from app.config import Settings
-from app.telegram.client import FloodWait, SessionExpired, TelegramService
+from app.telegram.client import FloodWait, SessionExpired, TelegramService, TelegramUnreachable
 
 
 def _settings(tmp_path: Path) -> Settings:
@@ -224,3 +226,63 @@ async def test_iter_history_session_expired_republishes_after_a_fresh_login(
         await service.iter_history(1002, since=None)
 
     assert events.published == [("session_expired", {}), ("session_expired", {})]
+
+
+# --- bounded connect (ARCH §7: a dead proxy must never hang a request) ------
+
+
+class _FakeClientHangingConnect:
+    """A client whose `connect()` never finishes — the dead-proxy shape.
+
+    Reproduces what actually happened in production: Telethon's own retry
+    loop walked 5 attempts against a timed-out SOCKS proxy (~150s) while
+    `GET /api/auth/status` held the SPA on "Loading…".
+    """
+
+    def __init__(self) -> None:
+        self.disconnected = False
+
+    def is_connected(self) -> bool:
+        return False
+
+    async def connect(self) -> None:
+        await asyncio.sleep(3600)
+
+    async def disconnect(self) -> None:
+        self.disconnected = True
+
+
+async def test_get_client_bounds_a_hanging_connect(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    service = TelegramService(_settings(tmp_path))
+    service._session_path.parent.mkdir(parents=True, exist_ok=True)
+    # Shrink the bound so the test stays instant; the real value is 15s.
+    monkeypatch.setattr(client_module, "_CONNECT_TIMEOUT_S", 0.05)
+    fake = _FakeClientHangingConnect()
+    service._client = fake  # type: ignore[assignment]
+
+    with pytest.raises(TelegramUnreachable):
+        await service._get_client()
+
+    # The half-built client is dropped (a fresh instance next call) and
+    # disconnected rather than left with a live background reconnect task.
+    assert fake.disconnected is True
+    assert service._client is None
+
+
+async def test_is_authenticated_returns_false_when_telegram_unreachable(
+    tmp_path: Path,
+) -> None:
+    service = TelegramService(_settings(tmp_path))
+    service._session_path.parent.mkdir(parents=True, exist_ok=True)
+    service._session_path.write_bytes(b"")  # a session file exists on disk
+
+    async def _fake_get_client() -> Any:
+        raise TelegramUnreachable()
+
+    service._get_client = _fake_get_client  # type: ignore[method-assign]
+
+    # `GET /api/auth/status` has no error case (ARCH §4): an unreachable
+    # Telegram reads as "not authenticated" so the guard renders S4.
+    assert await service.is_authenticated() is False
