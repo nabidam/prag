@@ -969,3 +969,47 @@ async def test_run_scan_publishes_channel_level_read_progress(
     testing = events.statuses("testing")
     assert testing[-1]["total"] == 1
     assert testing[-1]["tested"] == 1
+
+
+async def test_a_stalled_channel_is_demoted_so_the_next_scan_does_not_livelock(
+    db_conn: sqlite3.Connection,
+    db_path: Path,
+    vmess_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # The heaviest channels sort first (yield-first) and are exactly the ones
+    # that stall; without demotion every cycle opened on them, hit the
+    # 3-consecutive-timeout guard and aborted having read nothing.
+    _seed_channel(db_conn, 1001, "Stalls every time")
+    _seed_channel(db_conn, 2002, "Also stalls")
+    _seed_channel(db_conn, 3003, "Readable")
+    _set_configs_found(db_conn, 1001, 900)
+    _set_configs_found(db_conn, 2002, 800)
+    telegram = FakeTelegramService()
+    telegram.history = {3003: [f"proxy:\n{vmess_uri}"]}
+    telegram.timeout_for = {1001, 2002}
+    _all_working_fake_test_configs(monkeypatch)
+
+    scheduler = Scheduler(telegram, db_conn, xray_bin=Path("/fake/xray"))  # type: ignore[arg-type]
+
+    await scheduler.run_scan()
+    assert [call[0] for call in telegram.calls] == [1001, 2002, 3003]
+
+    # Second cycle: the two that stalled move behind the readable one.
+    telegram.calls.clear()
+    await scheduler.run_scan()
+    assert [call[0] for call in telegram.calls] == [3003, 1001, 2002]
+
+    assert scheduler._read_failures == {1001: 2, 2002: 2}
+
+    # They still trail while demoted, but a completed read now clears the
+    # record — the next cycle is back to the full yield-first order.
+    telegram.timeout_for.clear()
+    telegram.calls.clear()
+    await scheduler.run_scan()
+    assert [call[0] for call in telegram.calls] == [3003, 1001, 2002]
+    assert scheduler._read_failures == {}
+
+    telegram.calls.clear()
+    await scheduler.run_scan()
+    assert [call[0] for call in telegram.calls] == [1001, 2002, 3003]

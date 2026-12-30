@@ -248,6 +248,17 @@ class Scheduler:
         self._channel: int | None = None
         self._tested = 0
         self._total = 0
+        # Consecutive read failures per channel id, used to sort a stalled
+        # channel to the BACK of the next scan's queue. Without it the
+        # read-stall guard livelocks: the heaviest channels sort first
+        # (yield-first order), 3 of them stall back-to-back, the cycle
+        # aborts having read nothing, and the next cycle starts at the exact
+        # same three — observed in production as a run of
+        # `scan_read_stalled consecutive=3 scanned_so_far=0` and one channel
+        # with 18 timeouts. In-memory on purpose: it only needs to survive
+        # for the process that is running the cycles, and a restart is a
+        # perfectly good reason to give those channels another chance.
+        self._read_failures: dict[int, int] = {}
         # T17: seeded eagerly here (a direct, synchronous, one-time SQL
         # read — `__init__` isn't async, so this can't `asyncio.to_thread`
         # like the rest of this module does) so `next_scan_at` is already a
@@ -458,9 +469,13 @@ class Scheduler:
         `self._total` while reading each channel's history, then the same
         three fields re-based onto configs for the test phase) layered in.
         """
-        # Yield-first read order — see `repo.list_scan_order_channels`.
+        # Yield-first read order — see `repo.list_scan_order_channels` —
+        # then demoted towards the back if this channel recently stalled
+        # (see `_read_failures`). `sort` is stable, so channels with the
+        # same failure count keep the repo's yield/staleness order.
         all_channels = await db.to_thread(repo.list_scan_order_channels, self._conn)
         channels = [c for c in all_channels if c.enabled]
+        channels.sort(key=lambda channel: self._read_failures.get(channel.id, 0))
         if not channels:
             logger.info("scheduler.scan_no_enabled_channels")
             return ScanResult(
@@ -502,7 +517,10 @@ class Scheduler:
                 # `telegram/client.py` (with the channel id); count how many
                 # land back-to-back so a dead tunnel can't grind through the
                 # whole channel list one timeout at a time (see
-                # `_MAX_CONSECUTIVE_READ_TIMEOUTS`).
+                # `_MAX_CONSECUTIVE_READ_TIMEOUTS`), and record the failure
+                # so the next cycle starts with a readable channel instead of
+                # this one again (see `_read_failures`).
+                self._read_failures[channel.id] = self._read_failures.get(channel.id, 0) + 1
                 consecutive_read_timeouts += 1
                 if consecutive_read_timeouts >= _MAX_CONSECUTIVE_READ_TIMEOUTS:
                     logger.error(
@@ -525,6 +543,9 @@ class Scheduler:
                 # `continue`/`break` paths above advance it too.
                 self._tested += 1
             consecutive_read_timeouts = 0
+            # A completed read (even an empty one) clears this channel's
+            # demotion: the stall was transient, not a property of the channel.
+            self._read_failures.pop(channel.id, None)
             parsed: list[ParsedConfig] = []
             for text in messages:
                 parsed.extend(extract_configs(text))
