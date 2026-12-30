@@ -46,7 +46,9 @@ class FakeTelegramService:
     def block_on(self, event: asyncio.Event) -> None:
         self._block_event = event
 
-    async def iter_history(self, channel_id: int, since: int | None) -> list[str]:
+    async def iter_history(
+        self, channel_id: int, since: int | None, *, oldest_first: bool = False
+    ) -> list[str]:
         self.calls.append((channel_id, since))
         if self._block_event is not None:
             await self._block_event.wait()

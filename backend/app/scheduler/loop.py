@@ -630,6 +630,12 @@ class Scheduler:
                     self._publish("proxy_upsert", _proxy_row_to_upsert_payload(row))
 
         for channel_id, parsed in per_channel_configs.items():
+            # `scanned_at=now` is the read watermark, and it is only sound
+            # because `iter_history` reads NEWEST-first: `now` is an upper
+            # bound on "everything posted up to this moment", so the stamp
+            # never claims coverage of history the read never looked at.
+            # With the old oldest-first page, this same line skipped the
+            # fresh messages and left the pool re-testing month-old ones.
             await db.to_thread(
                 repo.bump_channel_scan_stats,
                 self._conn,
@@ -977,21 +983,20 @@ class Scheduler:
 
     async def _run_backfill_body(self, minutes: int) -> None:
         """The actual backfill body; see `run_backfill` for the lock
-        boundary around this. Reuses `iter_history(channel_id, since)` —
-        the same catch-up read `_run_scan_body` uses — rather than adding a
-        new Telethon call (`telegram/client.py` isn't in this task's file
-        list): `since` is computed as `live_forward_started_at - minutes`
-        (that settings key is stamped once, at the app's first-ever boot,
+        boundary around this. Reuses `iter_history(channel_id, since,
+        oldest_first=True)` — the same Telethon read `_run_scan_body` uses,
+        pointed the other way — rather than adding a new Telethon call:
+        `since` is computed as `live_forward_started_at - minutes` (that
+        settings key is stamped once, at the app's first-ever boot,
         `pool/repo.py`'s `_DEFAULT_SETTINGS` docstring), so the read window
-        starts *before* live-forward ever began and runs through to
-        whatever Telethon returns (capped by `iter_history`'s own
-        `_HISTORY_LIMIT` safety valve) — "surfaces older-than-live-forward
-        configs" (TASKS.md T26 AC). The window's tail end necessarily
-        overlaps everything catch-up/live-forward already read since boot;
-        that overlap is intentional, not a bug — `upsert_working_proxies`'s
-        dedup-by-identity makes re-reading an already-known config a
-        harmless refresh, never a duplicate row (PLAN C5: "dedup makes
-        re-reads no-ops").
+        starts *before* live-forward ever began and walks forward from
+        there, one `_HISTORY_LIMIT` page per channel — "surfaces
+        older-than-live-forward configs" (TASKS.md T26 AC). The window's
+        tail end necessarily overlaps everything catch-up/live-forward
+        already read since boot; that overlap is intentional, not a bug —
+        `upsert_working_proxies`'s dedup-by-identity makes re-reading an
+        already-known config a harmless refresh, never a duplicate row
+        (PLAN C5: "dedup makes re-reads no-ops").
 
         Deliberately does NOT bump `channels.last_scanned`/`configs_found`
         — same precedent `_handle_new_message_unsafe` already sets for "a
@@ -1040,7 +1045,13 @@ class Scheduler:
                 self._channel = channel.id
                 self._publish_status()
                 try:
-                    messages = await self._telegram.iter_history(channel.id, since)
+                    # `oldest_first`: backfill walks FORWARD from the start of
+                    # the user's window, which is the deep history it exists to
+                    # surface — the catch-up default (newest-first) would return
+                    # the same recent page a normal scan already has.
+                    messages = await self._telegram.iter_history(
+                        channel.id, since, oldest_first=True
+                    )
                 except Exception:
                     # Same per-channel resilience as _run_scan_body (ARCH
                     # §7): one channel's read failure is logged and

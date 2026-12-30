@@ -78,7 +78,9 @@ class FakeTelegramService:
     async def is_authenticated(self) -> bool:
         return self.authenticated
 
-    async def iter_history(self, channel_id: int, since: int | None) -> list[str]:
+    async def iter_history(
+        self, channel_id: int, since: int | None, *, oldest_first: bool = False
+    ) -> list[str]:
         return self.history.get(channel_id, [])
 
     async def list_dialogs(self) -> list[DialogInfo]:  # pragma: no cover

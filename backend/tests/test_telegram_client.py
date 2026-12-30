@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import time
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -75,8 +76,12 @@ class _FakeEvents:
 
 
 class _FakeMessage:
-    def __init__(self, text: str) -> None:
+    def __init__(self, text: str, date: datetime | None = None) -> None:
         self.message = text
+        # Newest-first reads stop at the `since` watermark by comparing
+        # dates, so every fake message needs one. Default is "now", which
+        # passes any past watermark the tests use.
+        self.date = date or datetime.now(tz=UTC)
 
 
 class _FakeMessageIter:
@@ -112,7 +117,12 @@ class _FakeHistoryClient:
         self.call_count = 0
 
     def iter_messages(
-        self, channel_id: int, *, offset_date: object, reverse: bool, limit: int
+        self,
+        channel_id: int,
+        *,
+        offset_date: object = None,
+        reverse: bool = False,
+        limit: int,
     ) -> _FakeMessageIter:
         outcome = self._outcomes[self.call_count]
         self.call_count += 1
@@ -345,3 +355,103 @@ async def test_iter_history_times_out_and_drops_the_connection(
     assert fake.disconnected is True
     # And the single-scan lock is released, not held forever.
     assert service._lock.locked() is False
+
+
+# --- read direction: newest-first for catch-up, forward for backfill --------
+
+
+class _DatedHistoryClient:
+    """`iter_messages` that yields (text, unix-ts) pairs in the order given
+    and records the kwargs it was called with, so the read DIRECTION can be
+    asserted — the bug this locks down was a direction mix-up, not a count.
+    """
+
+    def __init__(self, messages: list[tuple[str, int]]) -> None:
+        self._messages = messages
+        self._index = 0
+        self.kwargs: dict[str, Any] = {}
+
+    def iter_messages(self, channel_id: int, **kwargs: Any) -> _DatedHistoryClient:
+        self.kwargs = kwargs
+        self._index = 0
+        return self
+
+    def __aiter__(self) -> _DatedHistoryClient:
+        return self
+
+    async def __anext__(self) -> _FakeMessage:
+        if self._index >= len(self._messages):
+            raise StopAsyncIteration
+        text, ts = self._messages[self._index]
+        self._index += 1
+        return _FakeMessage(text, datetime.fromtimestamp(ts, tz=UTC))
+
+
+def _service_with_dated_history(
+    tmp_path: Path, messages: list[tuple[str, int]]
+) -> tuple[TelegramService, _DatedHistoryClient]:
+    service = TelegramService(_settings(tmp_path))
+    fake_client = _DatedHistoryClient(messages)
+
+    async def _fake_get_client() -> _DatedHistoryClient:
+        return fake_client
+
+    service._get_client = _fake_get_client  # type: ignore[method-assign]
+    return service, fake_client
+
+
+async def test_iter_history_reads_newest_first_and_stops_at_the_watermark(
+    tmp_path: Path,
+) -> None:
+    # Newest → oldest, as Telethon returns them. Everything at or below the
+    # watermark is already read, so the walk stops there instead of paging
+    # further back in time.
+    since = 2_000
+    service, fake = _service_with_dated_history(
+        tmp_path,
+        [
+            ("newest config", 3_000),
+            ("also new", 2_500),
+            ("at the watermark", 2_000),
+            ("already read", 1_000),
+        ],
+    )
+
+    texts = await service.iter_history(1001, since)
+
+    assert texts == ["newest config", "also new"]
+    # One page, newest-first: no `offset_date`/`reverse`, and the limit
+    # stays inside a single Telethon page so a lossy tunnel cannot stall a
+    # multi-request chain (see `_HISTORY_LIMIT`).
+    assert fake.kwargs.get("reverse") is None
+    assert fake.kwargs.get("offset_date") is None
+    assert fake.kwargs["limit"] == client_module._HISTORY_LIMIT
+    assert client_module._HISTORY_LIMIT <= 100
+
+
+async def test_iter_history_without_a_watermark_takes_the_whole_page(
+    tmp_path: Path,
+) -> None:
+    service, _fake = _service_with_dated_history(
+        tmp_path, [("a", 3_000), ("b", 2_500), ("c", 1_000)]
+    )
+
+    texts = await service.iter_history(1001, None)
+
+    assert texts == ["a", "b", "c"]
+
+
+async def test_iter_history_oldest_first_walks_forward_from_the_window_start(
+    tmp_path: Path,
+) -> None:
+    # The backfill direction (`POST /api/backfill`): start right after the
+    # window start and read towards the present, which is the deep history
+    # a catch-up scan deliberately never reaches.
+    since = 1_500
+    service, fake = _service_with_dated_history(tmp_path, [("deep old config", 1_600)])
+
+    texts = await service.iter_history(1001, since, oldest_first=True)
+
+    assert texts == ["deep old config"]
+    assert fake.kwargs["reverse"] is True
+    assert fake.kwargs["offset_date"] == datetime.fromtimestamp(since, tz=UTC)

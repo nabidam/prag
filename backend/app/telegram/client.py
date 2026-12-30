@@ -107,7 +107,16 @@ _HISTORY_TIMEOUT_S = 60.0
 # backfill window is T26 scope, not this — this cap just keeps a
 # pathologically chatty/never-scanned channel from reading unbounded
 # history into memory in one `run_scan()` call.
-_HISTORY_LIMIT = 500
+#
+# Sized to Telethon's own page size (`_MAX_CHUNK_SIZE` = 100) on purpose:
+# one 100-message `GetHistory` is ONE round-trip, measured at 0.6 s through
+# the deployment's proxy. 500 made every read a 5-request chain, and on a
+# tunnel that drops mid-stream the SECOND request never answers — measured
+# on a real channel: `limit=100` returned 100 messages in 0.6 s, `limit=500`
+# hung until it was killed at 180 s (the 60 s `_HISTORY_TIMEOUT_S` would
+# have fired). That chain is why almost every channel with a backlog paid
+# the full timeout, and why a 494-channel scan took hours.
+_HISTORY_LIMIT = 100
 
 LoginStep = Literal["code", "password", "done"]
 
@@ -463,21 +472,46 @@ class TelegramService:
                 )
             return result
 
-    async def iter_history(self, channel_id: int, since: int | None) -> list[str]:
-        """Read text messages posted in `channel_id` after `since` (unix
-        seconds, exclusive; `None` reads from the beginning of the channel's
-        history) — the manual-scan catch-up read (T11 `scheduler/loop.py`,
-        ARCH §2 "read history since `channels.last_scanned`"). Non-text
-        messages (media-only, service messages) are skipped: only
-        `Message.message` is returned, so the parser (a pure function over
-        text) never has to know about Telethon message types.
+    async def iter_history(
+        self, channel_id: int, since: int | None, *, oldest_first: bool = False
+    ) -> list[str]:
+        """Read the NEWEST text messages in `channel_id` that are newer than
+        `since` (unix seconds, exclusive; `None` takes the newest page
+        regardless of age) — the manual-scan catch-up read (T11
+        `scheduler/loop.py`, ARCH §2 "read history since
+        `channels.last_scanned`"). Non-text messages (media-only, service
+        messages) are skipped: only `Message.message` is returned, so the
+        parser (a pure function over text) never has to know about Telethon
+        message types.
+
+        Newest-first is the whole point: this used to read `reverse=True`
+        with `offset_date=since`, which returns the OLDEST messages in the
+        window — verified against a live channel, a Dec-7 marker returned
+        messages dated Dec 7-8 while the channel's newest post was Dec 28.
+        The scanner then advanced the watermark to `now`, so every cycle
+        re-tested month-old, long-dead configs and permanently skipped the
+        fresh ones (16.8k dead / 11 working in the pool at the time).
+        Reading newest-first (a) tests what the channel is posting NOW and
+        (b) makes the caller's `last_scanned = now` stamp honest, because
+        "nothing newer than now exists" is true regardless of where the
+        page stopped.
+
+        Bounded by `_HISTORY_LIMIT` (one Telethon page, one round-trip —
+        see that constant) and, in TIME, by `_HISTORY_TIMEOUT_S`: a stalled
+        socket raises `HistoryTimeout` (connection dropped) instead of
+        holding the single-scan lock forever.
+
+        `oldest_first=True` flips to the other direction — the 100 messages
+        immediately AFTER `since`, oldest first — which is what
+        `POST /api/backfill` needs (T26: walk FORWARD from the start of a
+        user-chosen window, so the deep history it is meant to surface is
+        what comes back, not the newest page a catch-up scan already has).
+        Direction is explicit because the two are different questions, not
+        two spellings of one: "what is this channel saying right now" vs
+        "what did it say from this point forward".
 
         Serialized under the same lock as every other Telethon call (ARCH
-        §1/§2 "Telegram serial"). Bounded by `_HISTORY_LIMIT` per call as a
-        safety valve — see its docstring. The whole read is additionally
-        bounded in TIME by `_HISTORY_TIMEOUT_S`: a stalled socket raises
-        `HistoryTimeout` (connection dropped) instead of holding the
-        single-scan lock forever.
+        §1/§2 "Telegram serial").
 
         T27 (ARCH §7, FR-6/EC-4, EC-5): this is the one Telegram call
         exclusively used from the background scheduler (never awaited from
@@ -492,13 +526,12 @@ class TelegramService:
         `except Exception: continue` (ARCH §7) already skips this round
         without changes there.
         """
-        offset_date = datetime.fromtimestamp(since, tz=UTC) if since is not None else None
         async with self._lock:
             while True:
                 client = await self._get_client()
                 try:
                     return await asyncio.wait_for(
-                        self._read_history(client, channel_id, offset_date),
+                        self._read_history(client, channel_id, since, oldest_first),
                         timeout=_HISTORY_TIMEOUT_S,
                     )
                 except TimeoutError as exc:
@@ -531,14 +564,35 @@ class TelegramService:
                     raise SessionExpired() from exc
 
     async def _read_history(
-        self, client: TelegramClient, channel_id: int, offset_date: datetime | None
+        self, client: TelegramClient, channel_id: int, since: int | None, oldest_first: bool = False
     ) -> list[str]:
         """The bounded-history read itself, split out so `iter_history` can
-        wrap ONE attempt in `asyncio.wait_for` (`_HISTORY_TIMEOUT_S`)."""
+        wrap ONE attempt in `asyncio.wait_for` (`_HISTORY_TIMEOUT_S`).
+
+        Newest-first (the default) stops at `since`: messages arrive newest
+        → oldest, so once one is at or before the watermark the rest of the
+        page is older still and there is nothing left to do this round.
+        `since is None` (a never-scanned channel) simply takes the whole
+        page.
+
+        `oldest_first` is the backfill's forward walk: start right after
+        `since` and read towards the present. Both directions stay inside
+        one `_HISTORY_LIMIT` page so neither can spiral into the multi-page
+        chain that stalls on a lossy tunnel.
+        """
         texts: list[str] = []
-        async for message in client.iter_messages(
-            channel_id, offset_date=offset_date, reverse=True, limit=_HISTORY_LIMIT
-        ):
+        if oldest_first:
+            offset_date = datetime.fromtimestamp(since, tz=UTC) if since is not None else None
+            async for message in client.iter_messages(
+                channel_id, offset_date=offset_date, reverse=True, limit=_HISTORY_LIMIT
+            ):
+                if message.message:
+                    texts.append(message.message)
+            return texts
+
+        async for message in client.iter_messages(channel_id, limit=_HISTORY_LIMIT):
+            if since is not None and message.date.timestamp() <= since:
+                break
             if message.message:
                 texts.append(message.message)
         return texts

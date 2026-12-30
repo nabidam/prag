@@ -42,7 +42,9 @@ class FakeTelegramService:
     property touch Telegram at all).
     """
 
-    async def iter_history(self, channel_id: int, since: int | None) -> list[str]:
+    async def iter_history(
+        self, channel_id: int, since: int | None, *, oldest_first: bool = False
+    ) -> list[str]:
         return []
 
 

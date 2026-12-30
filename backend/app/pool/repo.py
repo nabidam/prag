@@ -234,6 +234,12 @@ def bump_channel_scan_stats(
     its history: `last_scanned` is set to `scanned_at`, `configs_found` is
     incremented (not overwritten) by `configs_found_delta`.
 
+    `scanned_at` is the read watermark, so it must be an upper bound on what
+    the read could have seen. The scheduler passes its scan-start `now`,
+    which is sound only because `iter_history` reads newest-first ("nothing
+    newer than now exists"); the old oldest-first page plus a `now` stamp
+    was what silently skipped every fresh message in a channel.
+
     Additive rather than overwriting: each scan only reads *new* history
     since the previous `last_scanned` (catch-up, ARCH §2/FR-19), so
     `configs_found` is a running "total configs ever found in this channel"
