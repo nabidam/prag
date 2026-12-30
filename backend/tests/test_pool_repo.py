@@ -85,3 +85,69 @@ def test_mark_proxy_tested_dead_returns_none_for_unknown_identity(
     db_conn: sqlite3.Connection,
 ) -> None:
     assert repo.mark_proxy_tested_dead(db_conn, "no-such-identity", tested_at=1) is None
+
+
+# --- scan order: yield first, staleness second ------------------------------
+
+
+def _seed_channel_row(
+    conn: sqlite3.Connection,
+    channel_id: int,
+    *,
+    configs_found: int = 0,
+    last_scanned: int | None = None,
+) -> None:
+    conn.execute(
+        "INSERT INTO channels (id, username, title, type, member_count, enabled,"
+        " last_scanned, configs_found, created_at) VALUES (?, NULL, ?, 'channel', 1, 1, ?, ?, 1)",
+        (channel_id, f"c{channel_id}", last_scanned, configs_found),
+    )
+    conn.commit()
+
+
+def test_list_scan_order_reads_producers_before_never_productive_channels(
+    db_conn: sqlite3.Connection,
+) -> None:
+    # Ascending ids put every junk channel first; the scan order must not.
+    _seed_channel_row(db_conn, 1001, configs_found=0)
+    _seed_channel_row(db_conn, 1002, configs_found=0)
+    _seed_channel_row(db_conn, 1003, configs_found=0)
+    _seed_channel_row(db_conn, 9001, configs_found=42)
+
+    ordered = [row.id for row in repo.list_scan_order_channels(db_conn)]
+
+    assert ordered == [9001, 1001, 1002, 1003]
+
+
+def test_list_scan_order_prefers_the_least_recently_scanned_within_a_group(
+    db_conn: sqlite3.Connection,
+) -> None:
+    # Never-scanned (NULL) must come before any timestamp, oldest timestamp
+    # before newer ones, and both producers and non-producers honour it so a
+    # cycle that cannot finish still rotates through the group it reached.
+    _seed_channel_row(db_conn, 1001, configs_found=5, last_scanned=500)
+    _seed_channel_row(db_conn, 1002, configs_found=5, last_scanned=None)
+    _seed_channel_row(db_conn, 1003, configs_found=5, last_scanned=100)
+    _seed_channel_row(db_conn, 2001, configs_found=0, last_scanned=50)
+    _seed_channel_row(db_conn, 2002, configs_found=0, last_scanned=None)
+
+    ordered = [row.id for row in repo.list_scan_order_channels(db_conn)]
+
+    assert ordered == [1002, 1003, 1001, 2002, 2001]
+
+
+def test_list_scan_order_returns_the_same_row_shape_as_list_channels(
+    db_conn: sqlite3.Connection,
+) -> None:
+    _seed_channel_row(db_conn, 1001, configs_found=3, last_scanned=1234)
+
+    (row,) = repo.list_scan_order_channels(db_conn)
+
+    assert row == repo.list_channels(db_conn)[0]
+    assert (row.id, row.title, row.enabled, row.last_scanned, row.configs_found) == (
+        1001,
+        "c1001",
+        True,
+        1234,
+        3,
+    )

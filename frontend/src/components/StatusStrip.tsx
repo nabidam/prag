@@ -22,6 +22,12 @@ import { useEffect, useState } from "react";
 
 import { useChannels, useProxies, useScanStatus, type ScanStatus } from "@/lib/api";
 
+/** The read-phase cursor: " (12/494 channels)" while `total` is known, else
+ * empty (the very first frame of a run, before the channel list is read). */
+function readProgress(status: ScanStatus): string {
+  return status.total > 0 ? ` (${status.tested}/${status.total} channels)` : "";
+}
+
 /** UX.md S1 status-strip copy per `ScanStatus.state`. `channelTitle`
  * resolves the numeric `channel` peer id (ARCH §4) via the already-fetched
  * channels list so the line reads "Scanning <title>…" like UX.md's
@@ -32,7 +38,12 @@ function statusLineText(status: ScanStatus, channelTitle: string | undefined): s
     case "idle":
       return "Idle";
     case "scanning":
-      return channelTitle ? `Scanning ${channelTitle}…` : "Scanning…";
+      // `tested`/`total` count CHANNELS walked while the scan is reading
+      // history (they are re-based onto configs for `testing`), so the
+      // read phase gets a visible cursor instead of a static line.
+      return channelTitle
+        ? `Scanning ${channelTitle}…${readProgress(status)}`
+        : `Scanning…${readProgress(status)}`;
     case "testing":
       return `Testing ${status.tested}/${status.total}`;
     case "revalidating":

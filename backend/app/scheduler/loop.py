@@ -234,12 +234,16 @@ class Scheduler:
         # incremental progress would need a callback hook threaded through
         # `testing/engine.py`'s bounded `asyncio.gather` batch, which is
         # deferred to the WS live-push work (T15/T16) rather than added
-        # here. `total` becomes known once parsing finishes; `tested` jumps
-        # from 0 to `total` when the whole `test_configs` batch resolves
-        # (it's one bounded-concurrency gather, not incremental). That is
-        # still enough for the REST status poll to visibly ADVANCE across a
-        # scan's phases: idle -> scanning -> testing(total known, tested=0)
-        # -> testing(tested==total) -> idle.
+        # here. The counters are re-based per phase: while `scanning` they
+        # count CHANNELS read / channels to read (incremented per channel
+        # attempt, so the read phase visibly advances); from `testing` on
+        # they count configs — `total` becomes known once parsing finishes
+        # and `tested` jumps from 0 to `total` when the whole
+        # `test_configs` batch resolves (it's one bounded-concurrency
+        # gather, not incremental). That is still enough for the REST
+        # status poll to visibly ADVANCE across a scan's phases: idle ->
+        # scanning(0..N/N channels) -> testing(total configs known,
+        # tested=0) -> testing(tested==total) -> idle.
         self._state: Literal["idle", "scanning", "testing", "revalidating", "backfilling"] = "idle"
         self._channel: int | None = None
         self._tested = 0
@@ -289,14 +293,16 @@ class Scheduler:
 
     @property
     def tested(self) -> int:
-        """Configs tested so far this scan (T12 status poll `tested`
-        field) — see the coarse-progress note in `__init__`."""
+        """Progress so far in the current phase (T12 status poll `tested`
+        field): channels read while `state == "scanning"`, configs tested
+        once parsing is done — see the phase-rebasing note in `__init__`."""
         return self._tested
 
     @property
     def total(self) -> int:
-        """Total configs to test this scan, known once parsing finishes
-        (T12 status poll `total` field); `0` before that point."""
+        """Size of the current phase (T12 status poll `total` field):
+        enabled channels to read while `state == "scanning"`, then configs
+        to test once parsing finishes — `0` before either is known."""
         return self._total
 
     @property
@@ -448,11 +454,12 @@ class Scheduler:
 
     async def _run_scan_body(self) -> ScanResult:
         """The actual scan body (ARCH §2, FR-19/20) — T11 logic, with T12
-        status-poll progress bookkeeping (`self._channel` while reading
-        each channel's history; `self._state`/`self._total`/`self._tested`
-        around the test phase) layered in.
+        status-poll progress bookkeeping (`self._channel`/`self._tested`/
+        `self._total` while reading each channel's history, then the same
+        three fields re-based onto configs for the test phase) layered in.
         """
-        all_channels = await db.to_thread(repo.list_channels, self._conn)
+        # Yield-first read order — see `repo.list_scan_order_channels`.
+        all_channels = await db.to_thread(repo.list_scan_order_channels, self._conn)
         channels = [c for c in all_channels if c.enabled]
         if not channels:
             logger.info("scheduler.scan_no_enabled_channels")
@@ -474,11 +481,19 @@ class Scheduler:
         now = int(time.time())
         per_channel_configs: dict[int, list[ParsedConfig]] = {}
         consecutive_read_timeouts = 0
+        # Read-phase progress: while `state == "scanning"`, `tested`/`total`
+        # count CHANNELS walked, not configs (`total` is 0 for the entire
+        # read phase otherwise, so the UI could only ever show
+        # `Scanning <title>…` with no sign of movement — a 494-channel read
+        # looked identical to a hung one). Re-based onto configs once
+        # reading ends, below.
+        self._tested = 0
+        self._total = len(channels)
         for channel in channels:
             self._channel = channel.id
             # T15: `status` frame entering/advancing through the scanning
             # phase, with the channel currently being read (ARCH §4
-            # `channel?` field).
+            # `channel?` field) and how far along the read is.
             self._publish_status()
             try:
                 messages = await self._telegram.iter_history(channel.id, channel.last_scanned)
@@ -504,6 +519,11 @@ class Scheduler:
                 # the next scan retries from the same `last_scanned`.
                 logger.exception("scheduler.channel_history_failed channel=%s", channel.id)
                 continue
+            finally:
+                # One channel attempt is one unit of read progress whether it
+                # yielded messages, stalled, or failed — `finally` so the
+                # `continue`/`break` paths above advance it too.
+                self._tested += 1
             consecutive_read_timeouts = 0
             parsed: list[ParsedConfig] = []
             for text in messages:
@@ -990,7 +1010,11 @@ class Scheduler:
         self._total = 0
         self._publish_status()
         try:
-            all_channels = await db.to_thread(repo.list_channels, self._conn)
+            # Same yield-first order as the catch-up scan: a backfill reads
+            # every enabled channel over one shared window, and spending its
+            # first hours on channels that have never carried a config
+            # buries the useful ones exactly like it did for `run_scan`.
+            all_channels = await db.to_thread(repo.list_scan_order_channels, self._conn)
             channels = [c for c in all_channels if c.enabled]
             if not channels:
                 logger.info("scheduler.backfill_no_enabled_channels")

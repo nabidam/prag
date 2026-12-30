@@ -341,7 +341,10 @@ export default function Proxies() {
       {!isInitialLoading && proxies !== undefined && isEmpty && !noChannelsEnabled && (
         <div role="status" className="flex flex-1 flex-col items-center justify-center gap-3 text-center">
           <p className="text-body text-muted-foreground">
-            {scanStatusQuery.data && scanStatusQuery.data.total > 0
+            {/* `total` means "channels read" while a scan is reading and
+                "configs tested" only once it reaches the test phase, so this
+                "last scan found ..." copy is only truthful when idle. */}
+            {scanStatusQuery.data?.state === "idle" && scanStatusQuery.data.total > 0
               ? `No working proxies yet — last scan found 0 working / ${scanStatusQuery.data.total} tested`
               : "No working proxies yet"}
           </p>

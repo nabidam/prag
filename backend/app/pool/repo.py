@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import sqlite3
 import time
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from typing import Any, Literal
 
@@ -134,12 +134,13 @@ def upsert_channels(conn: sqlite3.Connection, dialogs: Sequence[ChannelSeed]) ->
     return sum(1 for d in dialogs if d.id not in existing_ids)
 
 
-def list_channels(conn: sqlite3.Connection) -> list[ChannelRow]:
-    """All channels, stable id order — backs `GET /api/channels` (ARCH §4)."""
-    rows = conn.execute(
-        "SELECT id, username, title, type, member_count, enabled, last_scanned, configs_found "
-        "FROM channels ORDER BY id"
-    ).fetchall()
+_CHANNEL_COLUMNS = (
+    "SELECT id, username, title, type, member_count, enabled, last_scanned, configs_found "
+    "FROM channels"
+)
+
+
+def _channel_rows(rows: Iterable[sqlite3.Row]) -> list[ChannelRow]:
     return [
         ChannelRow(
             id=row["id"],
@@ -153,6 +154,43 @@ def list_channels(conn: sqlite3.Connection) -> list[ChannelRow]:
         )
         for row in rows
     ]
+
+
+def list_channels(conn: sqlite3.Connection) -> list[ChannelRow]:
+    """All channels, stable id order — backs `GET /api/channels` (ARCH §4)."""
+    return _channel_rows(conn.execute(f"{_CHANNEL_COLUMNS} ORDER BY id").fetchall())
+
+
+def list_scan_order_channels(conn: sqlite3.Connection) -> list[ChannelRow]:
+    """All channels in the order the catch-up scan should read them — the
+    row shape is `list_channels`', only the ORDER BY differs.
+
+    Yield first, staleness second: a channel that has produced a config
+    before (`configs_found > 0`) is read before one that never has, and
+    within each group the least recently scanned goes first
+    (`COALESCE(last_scanned, 0)` so a never-scanned channel — NULL —
+    sorts first, ahead of the oldest timestamp).
+
+    Why not `ORDER BY id` (what this used to be, inherited from
+    `list_channels`): ids are creation order, so ascending id reads the
+    newest — and in practice least useful — channels first. Measured on a
+    494-channel set, only 90 channels had ever yielded a config and their
+    median position in id order was #203, while a read costs 0.3-60 s per
+    channel; the scan therefore spent roughly two hours on noise before
+    reaching the first half-decent channel, and the UI sat at
+    `tested=0 total=0` the whole time. Yield-first puts a working config on
+    screen in seconds.
+
+    Ordering never affects what is read in a *complete* cycle — every
+    enabled channel is still queued exactly once — but a cycle that cannot
+    finish now fails toward the productive end, and the untried tail keeps
+    its `last_scanned` so the next cycle resumes there.
+    """
+    rows = conn.execute(
+        f"{_CHANNEL_COLUMNS} "
+        "ORDER BY (configs_found > 0) DESC, COALESCE(last_scanned, 0) ASC, id ASC"
+    ).fetchall()
+    return _channel_rows(rows)
 
 
 def set_channel_enabled(conn: sqlite3.Connection, channel_id: int, enabled: bool) -> bool:

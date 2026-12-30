@@ -889,3 +889,81 @@ async def test_run_scan_tolerates_isolated_read_timeouts(
     # Non-consecutive timeouts never abort: the rest of the batch still runs.
     assert result.channels_scanned == 2
     assert _proxy_count(db_conn) == 1
+
+
+# --- yield-first read order + read-phase progress ---------------------------
+
+
+class _FakeEventHub:
+    """Captures every published frame (T15 EventHub seam), so the read-phase
+    `status` payloads can be asserted without a live websocket."""
+
+    def __init__(self) -> None:
+        self.frames: list[tuple[str, dict[str, object]]] = []
+
+    def publish(self, event_type: str, payload: dict[str, object]) -> None:
+        self.frames.append((event_type, dict(payload)))
+
+    def statuses(self, state: str) -> list[dict[str, object]]:
+        return [
+            payload
+            for event_type, payload in self.frames
+            if event_type == "status" and payload["state"] == state
+        ]
+
+
+def _set_configs_found(conn: sqlite3.Connection, channel_id: int, value: int) -> None:
+    conn.execute("UPDATE channels SET configs_found = ? WHERE id = ?", (value, channel_id))
+    conn.commit()
+
+
+async def test_run_scan_reads_channels_that_have_yielded_before_first(
+    db_conn: sqlite3.Connection,
+    db_path: Path,
+    vmess_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # 1001 sorts before 9001 by id, so id order would read the junk channel
+    # first and only reach the producer hours later on a real set.
+    _seed_channel(db_conn, 1001, "Never productive")
+    _seed_channel(db_conn, 9001, "Has yielded configs")
+    _set_configs_found(db_conn, 9001, 500)
+    telegram = FakeTelegramService()
+    telegram.history = {9001: [f"free proxy:\n{vmess_uri}"], 1001: ["chat only"]}
+    _all_working_fake_test_configs(monkeypatch)
+
+    scheduler = Scheduler(telegram, db_conn, xray_bin=Path("/fake/xray"))  # type: ignore[arg-type]
+    await scheduler.run_scan()
+
+    assert [call[0] for call in telegram.calls] == [9001, 1001]
+
+
+async def test_run_scan_publishes_channel_level_read_progress(
+    db_conn: sqlite3.Connection,
+    db_path: Path,
+    vmess_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _seed_channel(db_conn, 1001, "A")
+    _seed_channel(db_conn, 2002, "B")
+    _seed_channel(db_conn, 3003, "C")
+    telegram = FakeTelegramService()
+    telegram.history = {2002: [f"proxy:\n{vmess_uri}"]}
+    _all_working_fake_test_configs(monkeypatch)
+    events = _FakeEventHub()
+
+    scheduler = Scheduler(  # type: ignore[arg-type]
+        telegram, db_conn, xray_bin=Path("/fake/xray"), events=events
+    )
+    await scheduler.run_scan()
+
+    # While reading, `tested`/`total` count channels walked — one frame per
+    # channel attempt, so the strip advances instead of sitting at 0/0 for
+    # the whole read phase.
+    read_phase = [frame for frame in events.statuses("scanning") if frame["total"]]
+    assert [frame["tested"] for frame in read_phase] == [0, 1, 2]
+    assert {frame["total"] for frame in read_phase} == {3}
+    # Then they re-base onto configs for the test phase (1 parsed config).
+    testing = events.statuses("testing")
+    assert testing[-1]["total"] == 1
+    assert testing[-1]["tested"] == 1
